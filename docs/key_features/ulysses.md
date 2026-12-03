@@ -665,7 +665,7 @@ Both models use the same sampled video lengths, and all four modes use
 the same ordered latent-frame manifest for their model. The packers
 can change the order and number of samples processed in the measured
 window. Result JSON records the mix, excluded clip counts, and latent-frame
-histogram. Clips longer than 42 seconds are excluded by default, in
+histogram. Clips longer than 35 seconds are excluded by default, in
 addition to both models' temporal patch and RoPE limits. Use
 `--metadata-max-seconds` to change the duration cap. End-to-end step
 time includes latent generation by the data loader.

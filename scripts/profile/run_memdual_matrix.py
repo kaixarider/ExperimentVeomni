@@ -104,8 +104,8 @@ def parse_args():
     parser.add_argument(
         "--metadata-max-seconds",
         type=float,
-        default=42,
-        help="Exclude metadata clips longer than this duration (default: 42 seconds).",
+        default=35,
+        help="Exclude metadata clips longer than this duration (default: %(default)s seconds).",
     )
     parser.add_argument(
         "--kvf-backend",
