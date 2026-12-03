@@ -621,6 +621,8 @@ Async Ulysses) and `combined` (Anchor Batching + KVF) share the same
 four fixed-pack + Async Ulysses baselines. Each budget is run once
 per workload and saved under `fixed_target/<budget>ms/`.
 Each experiment writes one `<mode>.json` and a `<mode>.node<N>.log` for each node.
+Matrix output and node logs identify NVIDIA H800 80GB as the reference GPU.
+The JSON records this label in `reference_gpu` and the CUDA-reported device name in each `rank_placement` entry.
 
 ```bash
 python scripts/profile/run_memdual_matrix.py \

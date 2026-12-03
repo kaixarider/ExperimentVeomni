@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset, Subset
 
+from scripts.profile.run_memdual_matrix import REFERENCE_GPU
 from veomni.arguments import parse_args
 from veomni.data.diffusion.anchor_batching import AnchorStepSampler
 from veomni.distributed.parallel_state import use_parallel_state
@@ -271,6 +272,11 @@ class MemDualBenchmarkTrainer(DiTTrainer):
 
     def _build_model_runtime(self):
         args = self.base.args
+        if args.train.local_rank == 0:
+            gpu_name = torch.cuda.get_device_name(self.base.device)
+            print(
+                f"MemDual reference GPU: {REFERENCE_GPU} | CUDA GPU on {socket.gethostname()}: {gpu_name}", flush=True
+            )
         if args.benchmark.data_source != "real":
             return SyntheticWanRuntime(args.model, "base", train=args.train)
         return super()._build_model_runtime()
@@ -453,9 +459,13 @@ def run_benchmark(trainer, bench):
         (
             elapsed,
             trainer.samples,
-            socket.gethostname(),
-            parallel.local_rank,
-            group_root,
+            {
+                "rank": rank,
+                "host": socket.gethostname(),
+                "local_rank": parallel.local_rank,
+                "ulysses_group_root": group_root,
+                "gpu_name": torch.cuda.get_device_name(),
+            },
             nvshmem_kvf_symmetric_bytes(),
         ),
     )
@@ -466,6 +476,7 @@ def run_benchmark(trainer, bench):
     uses_anchor = bench.mode in ("anchor", "combined")
     result = {
         "mode": bench.mode,
+        "reference_gpu": REFERENCE_GPU,
         "data_source": bench.data_source,
         "model_config_path": getattr(trainer.base.args.model, "config_path", None),
         "model_weights_path": getattr(trainer.base.args.model, "model_path", None),
@@ -483,7 +494,7 @@ def run_benchmark(trainer, bench):
         "kvf_query_blocks": trainer.base.args.model.model_config["kvf_query_blocks"],
         "kvf_backend": kvf_backend,
         "nvshmem_symmetric_size": os.environ.get("NVSHMEM_SYMMETRIC_SIZE") if kvf_backend == "nvshmem" else None,
-        "kvf_symmetric_bytes_per_rank": [stats[5] for stats in rank_stats],
+        "kvf_symmetric_bytes_per_rank": [stats[3] for stats in rank_stats],
         "dp_size": parallel.dp_size,
         "ulysses_size": parallel.ulysses_size,
         "world_size": len(rank_stats),
@@ -492,10 +503,7 @@ def run_benchmark(trainer, bench):
         "samples": samples,
         "e2e_seconds": seconds,
         "e2e_slowest_rank": slowest_rank,
-        "rank_placement": [
-            {"rank": rank, "host": host, "local_rank": local_rank, "ulysses_group_root": group}
-            for rank, (_, _, host, local_rank, group, _) in enumerate(rank_stats)
-        ],
+        "rank_placement": [stats[2] for stats in rank_stats],
         "e2e_ms_per_step": 1000 * seconds / steps,
         "samples_per_second": samples / seconds,
     }

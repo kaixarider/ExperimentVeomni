@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXED_MODES = ("baseline", "kvf")
 ANCHOR_MODES = ("anchor", "combined")
 FIXED_TARGET_MS = (50_000, 100_000, 150_000, 200_000)
+REFERENCE_GPU = "NVIDIA H800 80GB"
 H800_SXM_DENSE_BF16_FLOPS_PER_SECOND = 989.5e12
 KVF_SECONDS = (14, 21, 28, 35)
 EXTRA_KVF_CP = {"t2v": 10, "ti2v": 12}
@@ -584,7 +585,8 @@ def main():
         modes_arg = ",".join(modes)
         print(
             f"{config.parent.relative_to(args.out_dir)}: {modes_arg} "
-            f"(CP {cp_size}, DP {dp_replicas}, {gpus_per_node} GPUs/node, ports {port}–{last_port})",
+            f"(reference GPU {REFERENCE_GPU}, CP {cp_size}, DP {dp_replicas}, "
+            f"{gpus_per_node} GPUs/node, ports {port}–{last_port})",
             flush=True,
         )
         first_port, port = port, last_port + 1
