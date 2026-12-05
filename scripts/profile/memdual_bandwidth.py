@@ -2,7 +2,7 @@
 
 import csv
 import json
-import os
+import math
 import re
 import shlex
 import shutil
@@ -11,7 +11,6 @@ import subprocess
 import sys
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
-from datetime import timedelta
 from pathlib import Path
 from statistics import median
 from uuid import uuid4
@@ -80,7 +79,7 @@ def discover(nodes, peer, gpus):
         print("SKIP NVLink: need idle NVLink-connected nodes with a readable FULL bandwidth mode.")
     rails = min(len(host["ib_ports"]) for host in inventory)
     if nodes == 2 and rails >= 2:
-        fabrics["ib"] = (hosts, list(dict.fromkeys([rails, (rails + 1) // 2, 1])))
+        fabrics["ib"] = (hosts, list(dict.fromkeys(["all", (rails + 1) // 2, 1])))
     else:
         print("SKIP IB: need two nodes with at least two active InfiniBand ports each.")
     return fabrics
@@ -116,65 +115,6 @@ def level_options(link, hosts, level):
         yield []
 
 
-def measure(link, output):
-    import torch
-    import torch.distributed as dist
-
-    rank, local, size, world = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "LOCAL_WORLD_SIZE", "WORLD_SIZE"))
-    torch.cuda.set_device(local)
-    dist.init_process_group("nccl", device_id=torch.device("cuda", local), timeout=timedelta(seconds=90))
-    try:
-        # Simultaneous node-local all-to-alls or one cross-node exchange per local rank.
-        groups = (
-            [list(range(i, i + size)) for i in range(0, world, size)]
-            if link == "nvlink"
-            else [[i, i + size] for i in range(size)]
-        )
-        for ranks in groups:
-            subgroup = dist.new_group(ranks, timeout=timedelta(seconds=90))
-            if rank in ranks:
-                group = subgroup
-                peers = len(ranks)
-        payload_bytes = (64 * 1024**2 // peers) * peers
-        send = torch.zeros(payload_bytes, dtype=torch.uint8, device="cuda")
-        recv = torch.empty_like(send)
-        samples = []
-        for trial in range(7):
-            dist.barrier()
-            torch.cuda.synchronize()
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            start.record()
-            for _ in range(10):
-                dist.all_to_all_single(recv, send, group=group)
-            end.record()
-            end.synchronize()
-            elapsed = torch.tensor(start.elapsed_time(end), device="cuda")
-            dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
-            if trial >= 2:
-                samples.append(10 * payload_bytes * (peers - 1) / peers / (elapsed.item() * 1e6))
-        bindings = [None] * world
-        dist.all_gather_object(
-            bindings, (os.uname().nodename, os.environ.get("NCCL_IB_HCA"), os.environ.get("NVSHMEM_HCA_LIST"))
-        )
-        if rank == 0:
-            output.write_text(
-                json.dumps(
-                    dict(
-                        link=link,
-                        host_port_filters=sorted(set(bindings)),
-                        gpus_per_node=size,
-                        payload_bytes=payload_bytes,
-                        trials_GBps=samples,
-                        median_GBps=median(samples),
-                    ),
-                    indent=2,
-                )
-                + "\n"
-            )
-    finally:
-        dist.destroy_process_group()
-
-
 def save_curves(root, rows):
     import matplotlib
 
@@ -195,61 +135,115 @@ def save_curves(root, rows):
             continue
         fig, axes = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
         for label, points in series.items():
-            by_rate = defaultdict(list)
+            by_level = defaultdict(list)
             for point in points:
-                by_rate[point["effective_GBps"]].append(point)
-            rates = sorted(by_rate)
+                by_level[point["level"]].append(point)
+            buckets = sorted(by_level.values(), key=lambda bucket: median(p["effective_GBps"] for p in bucket))
+            rates = [median(p["effective_GBps"] for p in bucket) for bucket in buckets]
             for ax, metric in zip(axes, ("e2e_ms_per_step", "samples_per_second")):
-                values = [[p[metric] for p in by_rate[rate]] for rate in rates]
+                values = [[p[metric] for p in bucket] for bucket in buckets]
                 centers = [median(v) for v in values]
                 spread = ([c - min(v) for c, v in zip(centers, values)], [max(v) - c for c, v in zip(centers, values)])
                 ax.errorbar(rates, centers, yerr=spread, fmt="o-", capsize=3, label=label)
         for ax, unit in zip(axes, ("Step time (ms)", "Throughput (samples/s)")):
-            ax.set(xlabel=f"Effective {link} payload bandwidth (GB/s per GPU)", ylabel=unit)
+            ax.set(xlabel=f"NCCL {link} All-to-All (GB/s per GPU)", ylabel=unit)
         axes[1].legend(fontsize="small")
         fig.suptitle(case)
         fig.savefig(root / f"{link}-{case.replace('/', '-')}.png", dpi=160)
         plt.close(fig)
 
 
-def calibrate(args, case, link, hosts, levels, root, launch):
-    trials = {}
-    config, _, cp, dp = case
-    for level in levels:
-        directory = root / link / str(level)
-        with level_options(link, hosts, level) as options:
-            if options is None:
-                continue
-            probe_dir = directory / f"calibration-cp{cp}-dp{dp}"
-            try:
-                launch(
-                    args,
-                    [(config, ("baseline",), cp, dp)],
-                    probe_dir,
-                    [*options, "--calibrate-link", link],
-                )
-            except subprocess.CalledProcessError as exc:
-                print(f"SKIP {link} {level} CP{cp}/DP{dp}: calibration failed (exit {exc.returncode}).")
-                continue
-            result = probe_dir / config.parent.relative_to(args.out_dir) / "calibration.json"
-            trials[level] = sorted(json.loads(result.read_text())["trials_GBps"])
+LIBRARIES = ("nccl", "nvshmem")
+CASES = ("p2p_32MiB", "alltoall_32MiB", "p2p_64MiB", "alltoall_64MiB")
+TOLERANCE = 0.10
 
-    rates = {}
-    last = None
-    for level in levels:
-        if level not in trials:
-            continue
-        values = trials[level]
-        rate = median(values)
-        # Require a 5% median drop and disjoint central three of the five trials.
-        if last is None or (rate < 0.95 * rates[last] and values[-2] < trials[last][1]):
-            rates[level] = rate
-            last = level
-    if levels[0] not in rates or len(rates) < 2:
-        print(f"SKIP {link} CP{cp}/DP{dp}: insufficient distinct calibrated points {trials}.")
-        return {}
-    print(f"{link} CP{cp}/DP{dp} effective GB/s per GPU: {rates}", flush=True)
-    return rates
+
+def check_bandwidth(measurements, *, restricted, previous=None, same_level=None):
+    """Return a specific rejection reason, or an empty string for a valid point."""
+    for case in CASES:
+        rates = []
+        for library in LIBRARIES:
+            samples = sorted(measurements[case][library]["trials_Gbit_s"])
+            if len(samples) != 5 or not all(math.isfinite(v) and v > 0 for v in samples):
+                return f"{library} {case}: invalid trial data"
+            rate = median(samples)
+            if max(abs(v / rate - 1) for v in samples) > TOLERANCE:
+                return f"{library} {case}: unstable trials"
+            if previous is not None:
+                faster = sorted(previous[case][library]["trials_Gbit_s"])
+                if rate >= 0.95 * median(faster) or samples[-2] >= faster[1]:
+                    return f"{library} {case}: no distinct bandwidth drop"
+            if same_level is not None:
+                prior = same_level[case][library]["median_Gbit_s"]
+                if max(rate, prior) > (1 + TOLERANCE) * min(rate, prior):
+                    return f"{library} {case}: bandwidth drifted since the initial calibration"
+            if restricted and case.endswith("_64MiB"):
+                smaller = measurements[case.replace("64MiB", "32MiB")][library]["median_Gbit_s"]
+                if max(rate, smaller) > (1 + TOLERANCE) * min(rate, smaller):
+                    return f"{library} {case}: 32 and 64 MiB have not reached a common plateau"
+            rates.append(rate)
+        if restricted and max(rates) > (1 + TOLERANCE) * min(rates):
+            return f"{case}: NCCL and NVSHMEM medians differ by more than 10%"
+    return ""
+
+
+def record_setting(root, link, level, cp, dp, stage, reason, measurements, artifact):
+    settings = root / "experiment-settings.md"
+    with settings.open("a") as stream:
+        if stream.tell() == 0:
+            stream.write(
+                "# Effective bandwidth before and after throttling\n\n"
+                "Decimal Gbit/s of outgoing fabric payload per GPU. Each cell gives the median of five "
+                "trials of ten exchanges, after two warmups. Raw samples, placement, HCA filters and "
+                "software versions are in the linked JSON. Native NVSHMEM collectives run with NCCL "
+                "delegation disabled. Each trial must be within 10% of its median. Restricted points "
+                "require matching library medians (larger/smaller ≤ 1.10) for both patterns and sizes, "
+                "a 32–64 MiB plateau within the same tolerance for each pattern, "
+                "and a >5% drop with disjoint middle-three trials in both libraries. Reapplied settings "
+                "are checked again immediately before training.\n"
+            )
+        condition = "unthrottled reference" if level in ("FULL", "all") else "restricted"
+        stream.write(f"\n## {link} {level}, {condition}, CP {cp}, DP {dp}, {stage}\n\n")
+        if reason:
+            status = f"SKIP — {reason}"
+        else:
+            status = "REFERENCE (native bandwidth)" if condition == "unthrottled reference" else "PASS"
+        print(f"{link} {level} CP{cp}/DP{dp} {stage}: {status}", flush=True)
+        stream.write(status + "\n")
+        if measurements:
+            stream.write(
+                "\n| Operation / payload | NCCL (Gbit/s) | NVSHMEM (Gbit/s) | Larger / smaller |\n"
+                "| --- | ---: | ---: | ---: |\n"
+            )
+            for case in CASES:
+                a, b = (measurements[case][lib]["median_Gbit_s"] for lib in LIBRARIES)
+                ratio = f"{max(a, b) / min(a, b):.3f}" if min(a, b) > 0 else "undefined"
+                stream.write(f"| {case} | {a:.3f} | {b:.3f} | {ratio} |\n")
+        if artifact:
+            stream.write(f"\n[Calibration evidence]({artifact.relative_to(root)})\n")
+
+
+def validate_setting(
+    args, case, root, stage, link, level, options, launch, *, restricted, previous=None, same_level=None
+):
+    config, _, cp, dp = case
+    probe_dir = root / link / str(level) / stage / f"calibration-cp{cp}-dp{dp}"
+    logs = probe_dir / config.parent.relative_to(args.out_dir)
+    measurements, artifact = None, None
+    if options is None:
+        reason = "hardware setting unavailable"
+    else:
+        try:
+            launch(args, [(config, ("baseline",), cp, dp)], probe_dir, [*options, "--calibrate-link", link])
+            artifact = logs / "calibration.json"
+            measurements = json.loads(artifact.read_text())["measurements"]
+            reason = check_bandwidth(measurements, restricted=restricted, previous=previous, same_level=same_level)
+        except subprocess.CalledProcessError as exc:
+            reason = f"microbenchmark failed (exit {exc.returncode})"
+            log = logs / "calibration.node0.log"
+            artifact = log if log.is_file() else None
+    record_setting(root, link, level, cp, dp, stage, reason, measurements, artifact)
+    return None if reason else measurements
 
 
 def new_run_directory(parent):
@@ -276,12 +270,50 @@ def run_sweep(args, configs, fabrics, launch):
     try:
         for link, (hosts, levels) in fabrics.items():
             for (cp, dp), cases in placements.items():
-                rates = calibrate(args, cases[0], link, hosts, levels, root, launch)
+                # Establish a native reference before attempting any hardware mutation on this placement.
+                reference = levels[0]
+                initial, faster = {}, {}
+                for level in levels:
+                    with level_options(link, hosts, level) as options:
+                        prior = next(reversed(initial.values()), None)
+                        point = validate_setting(
+                            args,
+                            cases[0],
+                            root,
+                            "preflight",
+                            link,
+                            level,
+                            options,
+                            launch,
+                            restricted=level != reference,
+                            previous=prior,
+                        )
+                    if point is not None:
+                        initial[level], faster[level] = point, prior
+                    elif level == reference:
+                        break
+                if len(initial) < 2:
+                    continue
+
                 for repeat in range(1, args.bandwidth_repeats + 1):
-                    for level in rates if repeat % 2 else reversed(rates):
-                        directory = root / link / str(level) / f"repeat-{repeat}"
+                    for level in initial if repeat % 2 else reversed(initial):
+                        stage = f"repeat-{repeat}"
+                        directory = root / link / str(level) / stage
                         with level_options(link, hosts, level) as options:
-                            if options is None:
+                            point = validate_setting(
+                                args,
+                                cases[0],
+                                root,
+                                stage,
+                                link,
+                                level,
+                                options,
+                                launch,
+                                restricted=level != reference,
+                                previous=faster[level],
+                                same_level=initial[level],
+                            )
+                            if point is None:
                                 continue
                             launch(args, cases, directory, options)
                         for config, modes, _, _ in cases:
@@ -293,7 +325,20 @@ def run_sweep(args, configs, fabrics, launch):
                                         link=link,
                                         repeat=repeat,
                                         level=level,
-                                        effective_GBps=rates[level],
+                                        effective_GBps=point["alltoall_64MiB"]["nccl"]["median_Gbit_s"] / 8,
+                                        **{
+                                            f"{lib}_{op}_Gbit_s": point[f"{op}_64MiB"][lib]["median_Gbit_s"]
+                                            for lib in LIBRARIES
+                                            for op in ("p2p", "alltoall")
+                                        },
+                                        calibration=str(
+                                            (
+                                                directory
+                                                / f"calibration-cp{cp}-dp{dp}"
+                                                / cases[0][0].parent.relative_to(args.out_dir)
+                                                / "calibration.json"
+                                            ).relative_to(root)
+                                        ),
                                         cp=cp,
                                         dp=dp,
                                         workload=str(workload),
@@ -317,13 +362,11 @@ if __name__ == "__main__":
         if probe(int(values[0]))["nvlink_mode"] not in ("FULL", "3QUARTER", "HALF"):
             sys.exit("NVLink calibration requires an active NVLink fabric and a verified bandwidth mode.")
     elif action == "ports":
-        count = int(values[0])
         ports = ib_ports()
+        count = len(ports) if values[0] == "all" else int(values[0])
         if not 1 <= count <= len(ports):
             sys.exit(f"Cannot select {count} active InfiniBand ports from {ports}")
         print(",".join(ports[:count]))
-    elif action == "measure":
-        measure(values[0], Path(values[1]))
     elif action == "mode":
         print(idle_mode())
     elif action == "set":

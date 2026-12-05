@@ -627,8 +627,8 @@ to coordinate settings and restore them on both hosts.
   `FULL` after each restricted block, including on benchmark errors.
   See the [NVIDIA SMI NVLink commands](https://docs.nvidia.com/deploy/nvidia-smi/index.html).
 - **InfiniBand** uses two nodes with at least two active IB ports each.
-  The full-port reference uses the smaller of the two port counts.
-  The other points use half that many (rounded up) and one port, taking
+  The unthrottled reference uses all active ports on each node.
+  The restricted points use half the smaller port count (rounded up) and one port, taking
   sorted HCA:port names locally. Each point uses NCCL's built-in IB
   transport and the NVSHMEM IBRC transport with matching HCA filters.
   Changing the number of ports changes aggregate available bandwidth
@@ -636,15 +636,68 @@ to coordinate settings and restore them on both hosts.
   per host. See the [NCCL](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-ib-hca)
   and [NVSHMEM](https://docs.nvidia.com/nvshmem/api/latest/gen/env.html) environment references.
 
-For each CP/DP configuration, calibration measures node-local NCCL
-all-to-all for NVLink or concurrent two-rank exchanges across hosts for IB.
-Each rank exchanges a 64 MiB buffer (rounded down to equal splits).
-The x-axis is decimal GB/s of outgoing payload per GPU, excluding the
-self-copy and using elapsed time on the slowest rank. After two warmups,
-each of five trials measures ten exchanges. A point qualifies when its
-median drops by more than 5% from the previous accepted point and their
-middle three trials do not overlap. If the full reference and at least one
-restricted point cannot be established, that fabric/placement is skipped.
+For each CP/DP placement, the first microbenchmark runs at full bandwidth,
+before any throttling. The same microbenchmark runs immediately after setting
+each restricted level, and again inside the applied setting before each
+training repetition. NCCL uses grouped send/receive and All-to-All. NVSHMEM
+uses a put-with-signal followed by receive completion and quiet for P2P, and
+its native All-to-All with NCCL delegation disabled. Each implementation
+receives the same rank list, payload, and traffic pattern. Received data is
+checked before timing. See the [NVSHMEM environment reference](https://docs.nvidia.com/nvshmem/api/latest/gen/env.html).
+
+On NVLink, all GPUs on each node concurrently send to their next local peer
+for P2P and exchange among all local peers for All-to-All. On IB, P2P pairs
+each rank with its counterpart on the other node, and All-to-All uses the
+cross-node CP groups. The numerator counts outgoing bytes crossing the fabric
+per GPU. For IB All-to-All this is half the payload, and for intra-node
+All-to-All it excludes the self-copy. Elapsed time is the maximum over ranks.
+Measurements use 32 and 64 MiB per rank (rounded down to equal partitions),
+two warmup trials and five measured trials of ten exchanges each.
+
+The following criteria apply before training at a restricted level.
+
+- For each library, operation, and size, all five trials must fall within 10%
+  of their median. Both libraries must show a median drop greater than 5%
+  from the preceding accepted level, with disjoint middle-three trials.
+- For each operation and size, the larger of the two library medians divided
+  by the smaller must be at most 1.10. For each library and operation, the
+  32 and 64 MiB medians must also agree within that ratio to support a
+  bandwidth plateau at the tested sizes.
+- Reapplying a level requires fresh measurements within a factor of 1.10 of
+  its preflight medians. A failed check skips training for that block. The
+  unthrottled reference records each library's native performance separately.
+
+Each sweep writes the measured medians, ratios, settings and pass/skip reasons
+to `experiment-settings.md`. Each calibration has a `calibration.json` with raw
+trials, rank placement, HCA filters and software versions. The rank-zero
+`calibration.node0.log` includes all measurements and each node saves its
+worker output. Curve CSV rows link to the calibration used for that repetition
+and include the four 64 MiB medians in decimal Gbit/s. Plots use the NCCL
+64 MiB All-to-All median in GB/s (8 Gbit/s = 1 GB/s) for the x-axis.
+
+**Unthrottled PCIe reference.** A separate local run on three NVIDIA A100
+80GB PCIe GPUs (NCCL 2.30.7, NVSHMEM4Py 0.4.1) produced these median
+per-GPU payload rates. These measurements characterize this host's PCIe
+path. NVLink and IB fairness decisions use their own before/after measurements.
+[Download the five measured trials for each PCIe case](../assets/memdual-pcie-reference.csv).
+
+| Payload per GPU | Operation | NCCL (Gbit/s) | NVSHMEM (Gbit/s) |
+| --- | --- | ---: | ---: |
+| 32 MiB | P2P | 102.49 | 163.62 |
+| 32 MiB | All-to-All | 33.14 | 18.23 |
+| 64 MiB | P2P | 103.47 | 164.33 |
+| 64 MiB | All-to-All | 32.59 | 10.24 |
+
+To measure an unthrottled local reference without loading either Wan model:
+
+```bash
+mkdir -p result/local-reference
+set -o pipefail
+CUDA_VISIBLE_DEVICES=0,1,2 NVSHMEM_SYMMETRIC_SIZE=512M \
+  torchrun --standalone --nproc-per-node=3 scripts/profile/memdual_microbenchmark.py \
+  --link local --output result/local-reference/calibration.json \
+  2>&1 | tee result/local-reference/calibration.node0.log
+```
 
 Fixed-length runs compare standard Ulysses, async Ulysses and KVF. The
 metadata and trace runs replay the same modes, packing budgets and inputs

@@ -45,6 +45,9 @@ Defaults are 5 warmup and 20 measured steps per run.
 The matrix then checks for controllable NVLink or multi-port InfiniBand and
 appends bandwidth curves for the same workloads. Add `--bandwidth-only` to
 run just the appendix, or `--skip-bandwidth` for the original matrix.
+Before and after throttling, matched NCCL and native NVSHMEM P2P and
+All-to-All tests log their measured bandwidth. Each sweep records the
+calibration results and acceptance decisions in `experiment-settings.md`.
 Unsupported fabrics print a skip reason and return successfully.
 [Details](docs/key_features/ulysses.md#run-both-models-and-both-data-sources)
 

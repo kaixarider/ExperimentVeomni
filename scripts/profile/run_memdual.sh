@@ -18,7 +18,7 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
                        Also accepts baseline-sync and anchor-sync.
   --nvshmem-symmetric-size SIZE
                        Heap per GPU. Default: NVSHMEM_SYMMETRIC_SIZE or 6G.
-  --ib-rails N         Use the first N active InfiniBand ports on each node for NCCL and NVSHMEM.
+  --ib-rails N|all     Use all or the first N active InfiniBand ports on each node for NCCL and NVSHMEM.
   --calibrate-link LINK Measure effective nvlink or ib bandwidth in place of training.
   --out-dir DIR        Logs and JSON results. Default: result/single in the checkout.
   --python PATH        Python executable in the training environment on both nodes.
@@ -162,7 +162,8 @@ export NVSHMEM_SYMMETRIC_SIZE="$nvshmem_symmetric_size"
 if [[ -n $calibrate_link ]]; then
     "$python_bin" -m torch.distributed.run --nnodes="$nodes" --nproc-per-node="$gpus" \
         --node-rank="$node_rank" --master-addr="$master_addr" --master-port="$master_port" --rdzv-conf=timeout=90 \
-        "$script_dir/memdual_bandwidth.py" measure "$calibrate_link" "$out_dir/calibration.json"
+        "$script_dir/memdual_microbenchmark.py" --link "$calibrate_link" --dp "${dp_replicas:-1}" \
+        --output "$out_dir/calibration.json" 2>&1 | tee -- "$out_dir/calibration.node$node_rank.log"
     if [[ -n $peer ]]; then wait "$peer_pid"; trap - EXIT; fi
     exit 0
 fi
