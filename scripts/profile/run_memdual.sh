@@ -18,6 +18,8 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
                        Also accepts baseline-sync and anchor-sync.
   --nvshmem-symmetric-size SIZE
                        Heap per GPU. Default: NVSHMEM_SYMMETRIC_SIZE or 6G.
+  --ib-rails N         Use the first N active InfiniBand ports on each node for NCCL and NVSHMEM.
+  --calibrate-link LINK Measure effective nvlink or ib bandwidth in place of training.
   --out-dir DIR        Logs and JSON results. Default: result/single in the checkout.
   --python PATH        Python executable in the training environment on both nodes.
   -h, --help           Show this help.
@@ -55,13 +57,17 @@ nvshmem_symmetric_size=${NVSHMEM_SYMMETRIC_SIZE:-6G}
 out_dir=result/single
 python_bin=$(command -v python || true)
 peer=
+ib_rails=
+calibrate_link=
 while (($#)); do
     case "$1" in
-        --master-addr|--peer|--node-rank|--nodes|--gpus-per-node|--master-port|--modes|--out-dir|--python|--nvshmem-symmetric-size)
+        --master-addr|--peer|--node-rank|--nodes|--gpus-per-node|--master-port|--modes|--out-dir|--ib-rails|--calibrate-link|--python|--nvshmem-symmetric-size)
             [[ $# -ge 2 && -n $2 ]] || fail "Missing value for $1."
             case "$1" in
                 --master-addr) master_addr=$2 ;;
                 --peer) peer=$2 ;;
+                --ib-rails) ib_rails=$2 ;;
+                --calibrate-link) calibrate_link=$2 ;;
                 --node-rank) node_rank=$2 ;;
                 --nodes) nodes=$2 ;;
                 --gpus-per-node) gpus=$2 ;;
@@ -112,6 +118,25 @@ for mode in "${cases[@]}"; do
     esac
 done
 
+fabric_options=()
+if [[ -n $ib_rails ]]; then
+    ports=$("$python_bin" "$script_dir/memdual_bandwidth.py" ports "$ib_rails")
+    export NCCL_NET=IB NCCL_NET_PLUGIN=none NCCL_IB_DISABLE=0 NCCL_IB_HCA="=$ports"
+    export NVSHMEM_REMOTE_TRANSPORT=ibrc NVSHMEM_IB_ENABLE_IBGDA=0
+    export NVSHMEM_ENABLE_NIC_PE_MAPPING=1 NVSHMEM_HCA_LIST="$ports"
+    unset NVSHMEM_HCA_PE_MAPPING
+    fabric_options+=(--ib-rails "$ib_rails")
+fi
+if [[ -n $calibrate_link ]]; then
+    [[ $calibrate_link == nvlink || $calibrate_link == ib ]] || fail "Unknown calibration link: $calibrate_link"
+    if [[ $calibrate_link == ib ]]; then
+        [[ $nodes == 2 && -n $ib_rails ]] || fail "IB calibration needs two nodes and --ib-rails."
+    else
+        "$python_bin" "$script_dir/memdual_bandwidth.py" verify-nvlink "$gpus"
+    fi
+    fabric_options+=(--calibrate-link "$calibrate_link")
+fi
+
 mkdir -p -- "$out_dir"
 
 if [[ -n $peer ]]; then
@@ -125,7 +150,7 @@ if [[ -n $peer ]]; then
         --master-addr "$master_addr" --master-port "$master_port" --node-rank 1 \
         --nodes "$nodes" --gpus-per-node "$gpus" --modes "$modes" --out-dir "$out_dir" \
         --nvshmem-symmetric-size "$nvshmem_symmetric_size" \
-        --python "$python_bin" "${peer_topology[@]}" -- "${overrides[@]}"
+        --python "$python_bin" "${peer_topology[@]}" "${fabric_options[@]}" -- "${overrides[@]}"
     ssh -o BatchMode=yes -- "$peer" "$remote_command" &
     peer_pid=$!
     trap 'kill "$peer_pid" 2>/dev/null || true' EXIT
@@ -134,6 +159,13 @@ fi
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export MEMDUAL_REORDER_RANKS=$((nodes == 2 && !single_cross_node_group))
 export NVSHMEM_SYMMETRIC_SIZE="$nvshmem_symmetric_size"
+if [[ -n $calibrate_link ]]; then
+    "$python_bin" -m torch.distributed.run --nnodes="$nodes" --nproc-per-node="$gpus" \
+        --node-rank="$node_rank" --master-addr="$master_addr" --master-port="$master_port" --rdzv-conf=timeout=90 \
+        "$script_dir/memdual_bandwidth.py" measure "$calibrate_link" "$out_dir/calibration.json"
+    if [[ -n $peer ]]; then wait "$peer_pid"; trap - EXIT; fi
+    exit 0
+fi
 for index in "${!cases[@]}"; do
     label=${cases[index]}
     mode=${label%-sync}

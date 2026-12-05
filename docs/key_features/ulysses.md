@@ -613,6 +613,50 @@ three video datasets. It runs the following workloads for each model.
 | Trace-derived synthetic, per ratio | `anchor`, `combined`, four `baseline` runs | `synthetic_trace/L<l>_M<m>_S<s>/` |
 | Dataset metadata with generated latents | `baseline`, `kvf`, `anchor`, `combined`, four fixed-target `baseline` runs | `metadata/` |
 
+#### Bandwidth sensitivity appendix
+
+The matrix checks each fabric after the original runs. To run only the
+appendix, add `--bandwidth-only` to the same matrix command. A one-node
+NVLink run uses `--nodes 1`. A two-node sweep uses `--peer` from node 0
+to coordinate settings and restore them on both hosts.
+
+- **NVLink** uses idle, fully NVLink-connected nodes that start in
+  `FULL` mode. On dedicated nodes with driver permission, the launcher
+  sets and reads back `3QUARTER` and `HALF` using `nvidia-smi nvlink`.
+  These modes affect the whole node. The launcher restores and verifies
+  `FULL` after each restricted block, including on benchmark errors.
+  See the [NVIDIA SMI NVLink commands](https://docs.nvidia.com/deploy/nvidia-smi/index.html).
+- **InfiniBand** uses two nodes with at least two active IB ports each.
+  The full-port reference uses the smaller of the two port counts.
+  The other points use half that many (rounded up) and one port, taking
+  sorted HCA:port names locally. Each point uses NCCL's built-in IB
+  transport and the NVSHMEM IBRC transport with matching HCA filters.
+  Changing the number of ports changes aggregate available bandwidth
+  and can also change GPU-to-NIC locality. Port selections are recorded
+  per host. See the [NCCL](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-ib-hca)
+  and [NVSHMEM](https://docs.nvidia.com/nvshmem/api/latest/gen/env.html) environment references.
+
+For each CP/DP configuration, calibration measures node-local NCCL
+all-to-all for NVLink or concurrent two-rank exchanges across hosts for IB.
+Each rank exchanges a 64 MiB buffer (rounded down to equal splits).
+The x-axis is decimal GB/s of outgoing payload per GPU, excluding the
+self-copy and using elapsed time on the slowest rank. After two warmups,
+each of five trials measures ten exchanges. A point qualifies when its
+median drops by more than 5% from the previous accepted point and their
+middle three trials do not overlap. If the full reference and at least one
+restricted point cannot be established, that fabric/placement is skipped.
+
+Fixed-length runs compare standard Ulysses, async Ulysses and KVF. The
+metadata and trace runs replay the same modes, packing budgets and inputs
+as the original matrix, including Anchor + KVF (`combined`). Each accepted
+point runs three times by default (`--bandwidth-repeats N`), alternating
+bandwidth order between repetitions. Under `result/bandwidth-*/`, each
+workload plot shows median step time and samples/s with min–max bars.
+`curves.csv` contains each repetition. Per-level directories retain the
+raw calibration trials, training logs and metrics JSON.
+
+#### Workload configuration
+
 The fixed-length pair uses one video per microbatch with async Ulysses
 for the baseline. The metadata KVF-only comparison also uses one video
 per microbatch for both KVF and its Async Ulysses baseline.

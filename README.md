@@ -42,6 +42,10 @@ for T2V (5 GPUs per node) and CP 12 for TI2V (6 GPUs per node).
 with H800-estimated budgets of 50, 100, 150, and 200 seconds.
 Each run saves a log per node and a metrics JSON under `result/<model>/<workload>/`.
 Defaults are 5 warmup and 20 measured steps per run.
+The matrix then checks for controllable NVLink or multi-port InfiniBand and
+appends bandwidth curves for the same workloads. Add `--bandwidth-only` to
+run just the appendix, or `--skip-bandwidth` for the original matrix.
+Unsupported fabrics print a skip reason and return successfully.
 [Details](docs/key_features/ulysses.md#run-both-models-and-both-data-sources)
 
 ## 🍪 Overview

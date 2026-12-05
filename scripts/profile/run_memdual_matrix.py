@@ -16,6 +16,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+if __package__:
+    from .memdual_bandwidth import discover, new_run_directory, run_sweep
+else:
+    from memdual_bandwidth import discover, new_run_directory, run_sweep
+
+
 ROOT = Path(__file__).resolve().parents[2]
 FIXED_MODES = ("baseline", "kvf")
 ANCHOR_MODES = ("anchor", "combined")
@@ -59,13 +65,10 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Run Wan MemDual ablations for two models and three sets of video metadata."
     )
-    parser.add_argument("--t2v-model", required=True, type=Path, help="Wan2.2-T2V Diffusers pipeline or transformer.")
-    parser.add_argument(
-        "--ti2v-model", required=True, type=Path, help="Wan2.2-TI2V Diffusers pipeline or transformer."
-    )
+    parser.add_argument("--t2v-model", type=Path, help="Wan2.2-T2V Diffusers pipeline or transformer.")
+    parser.add_argument("--ti2v-model", type=Path, help="Wan2.2-TI2V Diffusers pipeline or transformer.")
     parser.add_argument(
         "--datasets",
-        required=True,
         nargs=3,
         type=Path,
         metavar=("DATASET_1", "DATASET_2", "DATASET_3"),
@@ -163,7 +166,19 @@ def parse_args():
     parser.add_argument(
         "--dry-run", action="store_true", help="Validate inputs and write configs without starting GPUs."
     )
+    bandwidth = parser.add_mutually_exclusive_group()
+    bandwidth.add_argument(
+        "--bandwidth-only", action="store_true", help="Run only the conditional bandwidth appendix."
+    )
+    bandwidth.add_argument("--skip-bandwidth", action="store_true", help="Run only the original benchmark matrix.")
+    parser.add_argument(
+        "--bandwidth-repeats", type=int, default=3, help="Independent runs per accepted bandwidth point (default: 3)."
+    )
     args = parser.parse_args()
+    if args.bandwidth_repeats < 1:
+        parser.error("--bandwidth-repeats must be positive.")
+    if not args.bandwidth_only and not (args.t2v_model and args.ti2v_model and args.datasets):
+        parser.error("Provide --t2v-model, --ti2v-model and --datasets.")
     if args.steps < 0 or args.warmup_steps < 0:
         parser.error("Step counts must be nonnegative. Use --steps 0 to measure a full epoch.")
     args.kvf_seconds = sorted(set(args.kvf_seconds))
@@ -197,7 +212,7 @@ def parse_args():
         parser.error("Use an even GPU count with at least two GPUs in each Ulysses group.")
     if args.peer and (args.nodes != 2 or args.node_rank != 0):
         parser.error("--peer requires the two-node launch on node 0.")
-    if args.nodes == 2 and not args.master_addr and not args.dry_run:
+    if args.nodes == 2 and not args.master_addr and not args.dry_run and not args.bandwidth_only:
         parser.error("Set --master-addr to the reachable address of node 0.")
     return args
 
@@ -528,7 +543,18 @@ def packing_configs(args, model, workload, ulysses_size, *, metadata=None, trace
 
 def main():
     args = parse_args()
+    fabrics = None
+    if args.bandwidth_only and not args.dry_run:
+        fabrics = discover(args.nodes, args.peer, args.gpus_per_node)
+        if not fabrics:
+            return
+    if not (args.t2v_model and args.ti2v_model and args.datasets):
+        raise ValueError("Provide --t2v-model, --ti2v-model and --datasets for the workloads.")
+    if args.nodes == 2 and not args.master_addr and not args.dry_run:
+        raise ValueError("Set --master-addr to the reachable address of node 0.")
     args.out_dir = args.out_dir.resolve()
+    if args.bandwidth_only:
+        args.out_dir = new_run_directory(args.out_dir) / "inputs"
     paths = [path.resolve() for path in args.datasets]
     if len(set(paths)) != 3 or not all(path.exists() for path in paths):
         raise ValueError("--datasets requires three distinct existing metadata paths.")
@@ -578,9 +604,34 @@ def main():
             fixed = write_config(args, model, workload, cp_size, dp_replicas=1, seconds=seconds)
             configs.append((fixed, FIXED_MODES, cp_size, 1))
 
+    if not args.bandwidth_only:
+        launch_configs(args, configs, args.out_dir)
+    if not args.skip_bandwidth:
+        appendix = []
+        for config, modes, cp, dp in configs:
+            if config.parent.parent.name.startswith("synthetic_fixed"):
+                modes = ("baseline-sync", *modes)
+            appendix.append((config, modes, cp, dp))
+        if args.dry_run:
+            runs = sum(len(modes) for _, modes, _, _ in appendix)
+            print(
+                f"Bandwidth appendix: {runs} runs per accepted point × {args.bandwidth_repeats} repetitions; "
+                "NVLink FULL/3QUARTER/HALF and IB all/half/one port, subject to calibration."
+            )
+        else:
+            if fabrics is None:
+                fabrics = discover(args.nodes, args.peer, args.gpus_per_node)
+            run_sweep(args, appendix, fabrics, launch_configs)
+
+
+def launch_configs(args, configs, output, options=()):
     port = args.master_port
     for config, modes, cp_size, dp_replicas in configs:
+        directory = output / config.parent.relative_to(args.out_dir)
         gpus_per_node = cp_size * dp_replicas // args.nodes
+        # The appendix reuses ports after each foreground launcher and its peer have exited.
+        if output != args.out_dir:
+            port = args.master_port
         last_port = port + len(modes) - 1
         modes_arg = ",".join(modes)
         print(
@@ -607,7 +658,7 @@ def main():
             "--python",
             sys.executable,
             "--out-dir",
-            str(config.parent),
+            str(directory),
             "--modes",
             modes_arg,
         ]
@@ -619,7 +670,7 @@ def main():
             command.extend(("--nvshmem-symmetric-size", args.nvshmem_symmetric_size))
         if args.peer:
             command.extend(("--peer", args.peer))
-        subprocess.run(command, check=True, cwd=ROOT)
+        subprocess.run(command + list(options), check=True, cwd=ROOT)
 
 
 if __name__ == "__main__":
