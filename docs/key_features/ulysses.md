@@ -615,6 +615,14 @@ three video datasets. It runs the following workloads for each model.
 | Short-skew sweep, per ratio | No packing and all mixed-length packing comparisons below | `synthetic_short_skew/L<l>_M<m>_S<s>/` |
 | Dataset metadata with generated latents | No packing, KVF-only, and all mixed-length packing comparisons below | `metadata/` |
 
+For the extreme short-dominated distribution from Figure 12, run
+`bash scripts/profile/run_node0_all.sh --trace-only --trace-ratios 1:0:49`.
+This runs both models on 2% long and 98% short samples. Each video's duration is
+sampled within its bin. At the default 500 samples this gives 10 long and 490
+short videos. The focused run calibrates Anchor and tunes Fixed Target, uses
+four KVF query blocks by default (override with `--kvf-query-blocks`), and
+requires only the two model paths and the normal distributed launch settings.
+
 For every mixed-length workload, the matrix measures Anchor, Combined (Anchor + KVF),
 Compute-Aware Bucketing, SPFHP, BFD and the selected Fixed Target with both random and
 cost-based DP pairing. Both placements use the same complete microbatches after DP tail

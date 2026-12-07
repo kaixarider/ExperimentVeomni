@@ -216,6 +216,11 @@ def parse_args():
         help="Append a controlled long/short sweep from 50 to 98 percent short videos, at fixed pack capacity.",
     )
     parser.add_argument(
+        "--trace-only",
+        action="store_true",
+        help="Only benchmark the selected trace mixtures, including calibration and fixed-target tuning.",
+    )
+    parser.add_argument(
         "--trace-ratios",
         type=parse_ratio,
         nargs="+",
@@ -256,6 +261,13 @@ def parse_args():
         "--bandwidth-repeats", type=int, default=3, help="Independent runs per accepted bandwidth point (default: 3)."
     )
     args = parser.parse_args()
+    if args.trace_only:
+        if args.bandwidth_only:
+            parser.error("--trace-only and --bandwidth-only select different experiments.")
+        args.skip_bandwidth = True
+        args.skip_kvf_block_ablation = True
+        args.skip_extra_kvf_cp = True
+        args.kvf_seconds = []
     if args.bandwidth_repeats < 1:
         parser.error("--bandwidth-repeats must be positive.")
     if args.boundary_candidates < 1 or not (0.0 < args.boundary_tolerance < 0.5):
@@ -269,8 +281,8 @@ def parse_args():
     args.kvf_block_candidates = sorted(set(args.kvf_block_candidates))
     if args.kvf_ablation_steps < 1:
         parser.error("--kvf-ablation-steps must be positive.")
-    if not args.bandwidth_only and not (args.t2v_model and args.ti2v_model and args.datasets):
-        parser.error("Provide --t2v-model, --ti2v-model and --datasets.")
+    if not args.bandwidth_only and not (args.t2v_model and args.ti2v_model and (args.datasets or args.trace_only)):
+        parser.error("Provide both model paths and, for metadata workloads, --datasets.")
     if args.steps < 0 or args.warmup_steps < 0:
         parser.error("Step counts must be nonnegative. Use --steps 0 to measure a full epoch.")
     args.kvf_seconds = sorted(set(args.kvf_seconds))
@@ -1042,34 +1054,10 @@ def packing_configs(
     yield config, modes, ulysses_size, 2
 
 
-def main():
-    args = parse_args()
-    fabrics = None
-    if args.bandwidth_only and not args.dry_run:
-        fabrics = discover(
-            args.nodes,
-            args.peer,
-            args.gpus_per_node,
-            master_addr=args.master_addr,
-            contention_gbps=args.ib_contention_gbps,
-        )
-        if not fabrics:
-            return
-    if not (args.t2v_model and args.ti2v_model and args.datasets):
-        raise ValueError("Provide --t2v-model, --ti2v-model and --datasets for the workloads.")
-    if args.nodes == 2 and not args.master_addr and not args.dry_run:
-        raise ValueError("Set --master-addr to the reachable address of node 0.")
-    args.out_dir = args.out_dir.resolve()
-    if args.bandwidth_only:
-        args.out_dir = new_run_directory(args.out_dir) / "inputs"
+def load_metadata_mix(args, models):
     paths = [path.resolve() for path in args.datasets]
     if len(set(paths)) != 3 or not all(path.exists() for path in paths):
         raise ValueError("--datasets requires three distinct existing metadata paths.")
-    ulysses_size = args.gpus_per_node * args.nodes // 2
-    models = [
-        load_model("t2v", args.t2v_model, ulysses_size, args.extra_kvf_cp.get("t2v")),
-        load_model("ti2v", args.ti2v_model, ulysses_size, args.extra_kvf_cp.get("ti2v")),
-    ]
     min_frames = max(min_video_frames(model) for model in models)
     # The temporal RoPE table caps patch tokens per axis, before packing.
     max_frames = min(
@@ -1091,23 +1079,53 @@ def main():
         target_fps=VIDEO_FPS,
         seed=DATA_SEED,
     )
+    return raw_frames, mix
+
+
+def main():
+    args = parse_args()
+    fabrics = None
+    if args.bandwidth_only and not args.dry_run:
+        fabrics = discover(
+            args.nodes,
+            args.peer,
+            args.gpus_per_node,
+            master_addr=args.master_addr,
+            contention_gbps=args.ib_contention_gbps,
+        )
+        if not fabrics:
+            return
+    if not (args.t2v_model and args.ti2v_model and (args.datasets or args.trace_only)):
+        raise ValueError("Provide both model paths and, for metadata workloads, --datasets.")
+    if args.nodes == 2 and not args.master_addr and not args.dry_run:
+        raise ValueError("Set --master-addr to the reachable address of node 0.")
+    args.out_dir = args.out_dir.resolve()
+    if args.bandwidth_only:
+        args.out_dir = new_run_directory(args.out_dir) / "inputs"
+    ulysses_size = args.gpus_per_node * args.nodes // 2
+    models = [
+        load_model("t2v", args.t2v_model, ulysses_size, args.extra_kvf_cp.get("t2v")),
+        load_model("ti2v", args.ti2v_model, ulysses_size, args.extra_kvf_cp.get("ti2v")),
+    ]
+    metadata = None if args.trace_only else load_metadata_mix(args, models)
     calibrations = profile_model_boundaries(args, models, ulysses_size)
     kvf_by_duration, kvf_by_model = select_kvf_query_blocks(args, models, ulysses_size, calibrations)
     configs = []
     for model in models:
         calibration = calibrations[model.kind]
         model_blocks = kvf_by_model[model.kind]
-        configs.extend(
-            packing_configs(
-                args,
-                model,
-                "metadata",
-                ulysses_size,
-                metadata=(raw_frames, mix),
-                calibration=calibration,
-                kvf_query_blocks=model_blocks,
+        if metadata is not None:
+            configs.extend(
+                packing_configs(
+                    args,
+                    model,
+                    "metadata",
+                    ulysses_size,
+                    metadata=metadata,
+                    calibration=calibration,
+                    kvf_query_blocks=model_blocks,
+                )
             )
-        )
         for seconds in args.kvf_seconds:
             fixed = write_config(
                 args,

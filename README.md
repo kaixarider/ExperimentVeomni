@@ -42,6 +42,7 @@ at native bandwidth on the same videos, reusing the fastest τ throughout the sw
 For mixed-length inputs, all six packing strategies also run with random whole-pack placement and similar-cost packs on the same DP step. Anchor and Combined additionally keep their native joint schedule. Each comparison uses identical packs and the same selected fixed target. The native, random and cost-paired plots normalize to Anchor under the corresponding schedule.
 Each run saves a log per node and a metrics JSON under `result/<model>/<workload>/`.
 Add `--short-skew-sweep` to compare 50%, 80%, 90%, 96% and 98% short videos at a fixed pack capacity, with medium videos excluded.
+To run only the paper’s extreme 98%-short mixture, pass `--trace-only --trace-ratios 1:0:49` to the node-0 launcher. It samples durations within each bin, calibrates each model, and measures all random and cost-paired packing variants.
 Mixed-length runs report the makespan of the same DP-aligned video cohort and normalize it to Anchor. Fixed-duration KVF runs default to 5 warmup and 20 measured steps.
 The matrix then checks for cross-node InfiniBand (user-space multi-rail HCA selection or single-rail `ib_write_bw --rate_limit_type=SW` CPU-DRAM bypass contention) and
 appends bandwidth curves for the same workloads. Add `--bandwidth-only` to
