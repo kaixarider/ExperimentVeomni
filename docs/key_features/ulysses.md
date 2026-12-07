@@ -624,6 +624,9 @@ sorts whole packs by the profiled dense cost
 packs to the replicas of a synchronized step. Anchor and Combined also run their
 original joint planner. No packing and KVF-only provide single-video references.
 
+Running `run_memdual.sh CONFIG.yaml` without `--modes` also schedules both DP placements
+for each packing strategy. When its config sets a fixed runtime target, it compares both
+placements for the fixed-target baseline and KVF as well.
 Use `--modes anchor,anchor-random,anchor-cost` in `run_memdual.sh` to run all three
 Anchor schedules. Through the Python entry point use `--benchmark.dp_pairing` with
 `native`, `random` or `cost`. Mixed-length metrics report the effective `dp_pairing`

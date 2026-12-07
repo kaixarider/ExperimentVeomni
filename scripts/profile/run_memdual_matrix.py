@@ -57,6 +57,21 @@ class WanModel:
     attention_head_dim: int = 0
 
 
+def standalone_modes(config_path, overrides):
+    """List launcher defaults, including paired single-mode references when they pack to a fixed target."""
+    import yaml
+
+    with open(config_path) as stream:
+        benchmark = (yaml.safe_load(stream) or {}).get("benchmark") or {}
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--benchmark.fixed_target_runtime", dest="target", default=benchmark.get("fixed_target_runtime"))
+    args, _ = parser.parse_known_args(overrides)
+    modes = (*FIXED_MODES, *MIXED_MODES)
+    if args.target is not None:
+        modes += ("baseline-cost", "kvf-cost")
+    return modes
+
+
 def parse_ratio(value):
     try:
         weights = tuple(int(item) for item in value.split(":"))

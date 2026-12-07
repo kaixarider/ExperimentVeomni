@@ -14,7 +14,7 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
   --single-cross-node-group
                        Put all ranks on both nodes in one Ulysses group with DP 1.
   --master-port N      First rendezvous port. Default: 29500 (or MASTER_PORT).
-  --modes LIST         Comma-separated modes. Default: baseline,kvf,anchor,combined,spfhp,bfd,bucketing.
+  --modes LIST         Comma-separated modes. Default: reference modes and both DP placements for packing.
                        Use -random or -cost on packing modes for DP pairing; -sync selects sync attention.
   --nvshmem-symmetric-size SIZE
                        Heap per GPU. Default: NVSHMEM_SYMMETRIC_SIZE or 8G.
@@ -53,7 +53,7 @@ single_cross_node_group=0
 node_rank=${NODE_RANK:-0}
 master_addr=${MASTER_ADDR:-}
 master_port=${MASTER_PORT:-29500}
-modes=baseline,kvf,anchor,combined,spfhp,bfd,bucketing
+modes=
 nvshmem_symmetric_size=${NVSHMEM_SYMMETRIC_SIZE:-8G}
 out_dir=result/single
 python_bin=$(command -v python || true)
@@ -112,6 +112,17 @@ else
     ((single_cross_node_group == 0)) || fail "--single-cross-node-group requires two nodes."
     master_addr=${master_addr:-127.0.0.1}
 fi
+if [[ -z $modes ]]; then
+    if ((profile_boundary)) || [[ -n $calibrate_link ]]; then
+        modes=baseline
+    else
+        modes=$("$python_bin" -c '
+import sys
+from scripts.profile.run_memdual_matrix import standalone_modes
+print(",".join(standalone_modes(sys.argv[1], sys.argv[2:])))
+' "$config" "${overrides[@]}")
+    fi
+fi
 IFS=, read -r -a cases <<< "$modes"
 (("${#cases[@]}" > 0 && master_port + ${#cases[@]} - 1 <= 65535)) || fail "Invalid modes or port range."
 for mode in "${cases[@]}"; do
@@ -119,7 +130,7 @@ for mode in "${cases[@]}"; do
         baseline|kvf|anchor|combined|spfhp|bfd|bucketing|baseline-sync|anchor-sync) ;;
         *-cost|*-random)
             case "${mode%-*}" in
-                baseline|anchor|combined|spfhp|bfd|bucketing) ;;
+                baseline|kvf|anchor|combined|spfhp|bfd|bucketing) ;;
                 *) fail "Unknown packing mode: $mode" ;;
             esac ;;
         *) fail "Unknown benchmark mode: $mode" ;;
