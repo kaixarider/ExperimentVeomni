@@ -133,6 +133,14 @@ def save_curves(root, rows):
     for (link, case), series in workloads.items():
         if len({p["level"] for points in series.values() for p in points}) < 2:
             continue
+        cohorts = {(p.get("workload_digest"), p.get("samples")) for points in series.values() for p in points}
+        full = any(digest is not None for digest, _ in cohorts)
+        if full and (
+            len(cohorts) != 1 or any(p.get("makespan_seconds") is None for points in series.values() for p in points)
+        ):
+            raise ValueError(f"Inconsistent makespan workloads for {link}/{case}.")
+        metric = ("makespan_seconds", "Makespan (s)") if full else ("e2e_ms_per_step", "Step time (ms)")
+        metrics = (metric, ("samples_per_second", "Throughput (samples/s)"))
         fig, axes = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
         for label, points in series.items():
             by_level = defaultdict(list)
@@ -140,12 +148,12 @@ def save_curves(root, rows):
                 by_level[point["level"]].append(point)
             buckets = sorted(by_level.values(), key=lambda bucket: median(p["effective_GBps"] for p in bucket))
             rates = [median(p["effective_GBps"] for p in bucket) for bucket in buckets]
-            for ax, metric in zip(axes, ("e2e_ms_per_step", "samples_per_second")):
-                values = [[p[metric] for p in bucket] for bucket in buckets]
+            for ax, (key, _) in zip(axes, metrics):
+                values = [[p[key] for p in bucket] for bucket in buckets]
                 centers = [median(v) for v in values]
                 spread = ([c - min(v) for c, v in zip(centers, values)], [max(v) - c for c, v in zip(centers, values)])
                 ax.errorbar(rates, centers, yerr=spread, fmt="o-", capsize=3, label=label)
-        for ax, unit in zip(axes, ("Step time (ms)", "Throughput (samples/s)")):
+        for ax, (_, unit) in zip(axes, metrics):
             ax.set(xlabel=f"NCCL {link} All-to-All (GB/s per GPU)", ylabel=unit)
         axes[1].legend(fontsize="small")
         fig.suptitle(case)
@@ -350,6 +358,9 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                                         dp=dp,
                                         workload=str(workload),
                                         mode=mode,
+                                        makespan_seconds=result.get("makespan_seconds"),
+                                        workload_digest=result.get("workload_digest"),
+                                        samples=result["samples"],
                                         e2e_ms_per_step=result["e2e_ms_per_step"],
                                         samples_per_second=result["samples_per_second"],
                                     )

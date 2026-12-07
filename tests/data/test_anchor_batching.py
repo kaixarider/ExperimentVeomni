@@ -50,6 +50,37 @@ def test_capacity_baselines_preserve_samples_and_sp_budget_when_aligning_dp(mode
     assert stats["mean_dp_max_over_mean_sum_l2"] == pytest.approx(1.6)
 
 
+def test_makespan_covers_same_rows_across_packing_strategies():
+    from torch.utils.data import Subset
+
+    from scripts.profile.benchmark_memdual import BenchmarkConfig, MemDualBenchmarkTrainer
+
+    lengths = [12, 3, 2, 1, 11, 1, 2, 2, 1, 9]
+    config = AnchorBatchingConfig("unused", long_boundary=8, max_pack_tokens=14, window_size=6)
+    trainer = object.__new__(MemDualBenchmarkTrainer)
+    bench = BenchmarkConfig(data_source="real", measure_makespan=True)
+    args = SimpleNamespace(benchmark=bench, train=SimpleNamespace(seed=42))
+    trainer.base = SimpleNamespace(args=args, train_dataset=Subset(lengths, list(range(len(lengths)))))
+    digests = set()
+    for mode, target in (
+        ("anchor", None),
+        ("combined", None),
+        ("spfhp", None),
+        ("bfd", None),
+        ("baseline", 60),
+        ("baseline", None),
+    ):
+        bench.mode, bench.fixed_target_runtime = mode, target
+        rounds, tail = trainer._plan_packed_rounds(lengths, 3, 1, config)
+        assert sorted(i for group in rounds for pack in group for i in pack) == list(range(9))
+        assert tail == [9]
+        digests.add(trainer.workload_digest)
+    assert len(digests) == 1
+    trainer.base.train_dataset.indices.reverse()
+    trainer._plan_packed_rounds(lengths, 3, 1, config)
+    assert trainer.workload_digest not in digests
+
+
 def test_anchor_replicas_agree_on_microsteps_and_global_sample_count():
     rounds = [[[0], [1, 2]], [[3, 4], [5]], [[6], [7, 8, 9]]]
     samplers = [AnchorStepSampler(rounds, rank, 2, 2, True, 42) for rank in range(2)]

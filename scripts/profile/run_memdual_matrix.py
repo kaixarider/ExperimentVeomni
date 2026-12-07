@@ -74,7 +74,12 @@ def parse_args():
         metavar=("DATASET_1", "DATASET_2", "DATASET_3"),
         help="Three metadata files or directories of CSV, CSV.GZ, or Parquet shards.",
     )
-    parser.add_argument("--steps", type=int, default=20, help="Measured optimizer steps per experiment (default: 20).")
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=20,
+        help="Measured steps in fixed-duration KVF experiments (default: 20). Mixed workloads time all selected videos.",
+    )
     parser.add_argument("--warmup-steps", type=int, default=5, help="Untimed optimizer steps (default: 5).")
     parser.add_argument("--nodes", type=int, choices=(1, 2), default=2)
     parser.add_argument("--gpus-per-node", type=int, default=8)
@@ -202,7 +207,7 @@ def parse_args():
         for kind, cp_size in EXTRA_KVF_CP.items()
         if args.nodes == 2 and not args.skip_extra_kvf_cp and cp_size // 2 <= args.gpus_per_node
     }
-    packing_runs = (1 + len(args.trace_ratios)) * (1 + len(ANCHOR_MODES)) + len(FIXED_MODES)
+    packing_runs = (1 + len(args.trace_ratios)) * (1 + len(ANCHOR_MODES)) + len(FIXED_MODES) + len(args.trace_ratios)
     fixed_runs = len(FIXED_MODES) * len(args.kvf_seconds)
     runs = 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs
     if not 0 <= args.node_rank < args.nodes or not 1 <= args.master_port <= 65536 - runs:
@@ -462,6 +467,7 @@ def write_config(
         "synthetic": synthetic,
         "warmup_steps": args.warmup_steps,
         "steps": args.steps,
+        "measure_makespan": metadata is not None or trace_ratio is not None,
         "fixed_target_runtime": fixed_target,
         "fixed_target_runtime_ms": fixed_target_ms,
     }
@@ -536,7 +542,7 @@ def packing_configs(args, model, workload, ulysses_size, *, metadata=None, trace
         yield config, ("baseline",), ulysses_size, 2
     config = write_config(args, model, workload, ulysses_size, metadata=metadata, trace_ratio=trace_ratio)
     # Metadata also has a KVF-only comparison with fixed-size microbatches.
-    modes = (*FIXED_MODES, *ANCHOR_MODES) if metadata is not None else ANCHOR_MODES
+    modes = (*FIXED_MODES, *ANCHOR_MODES) if metadata is not None else ("baseline", *ANCHOR_MODES)
     yield config, modes, ulysses_size, 2
 
 
@@ -653,19 +659,20 @@ def select_fixed_targets(args, configs):
             for path, _, _, _ in cases:
                 result_path = tuning / path.parent.relative_to(args.out_dir) / f"baseline.node{args.node_rank}.json"
                 metrics = json.loads(result_path.read_text())
-                elapsed = metrics["e2e_seconds"]
+                elapsed = metrics["makespan_seconds"]
                 if not math.isfinite(elapsed) or elapsed <= 0 or metrics["samples"] < 1:
                     raise ValueError(f"Invalid fixed-target tuning measurement in {result_path}")
                 candidates.append(
                     dict(
                         budget=path.parent.name,
                         samples=metrics["samples"],
+                        workload_digest=metrics["workload_digest"],
                         seconds=elapsed,
                         result=str(result_path.relative_to(args.out_dir)),
                     )
                 )
-            if len({row["samples"] for row in candidates}) != 1:
-                raise ValueError(f"Fixed-target tuning did not cover the same number of videos for {workload}.")
+            if len({(row["samples"], row["workload_digest"]) for row in candidates}) != 1:
+                raise ValueError(f"Fixed-target tuning did not cover the same videos for {workload}.")
             best = min(range(len(cases)), key=lambda i: candidates[i]["seconds"])
             winner = cases[best][0]
         excluded.update(path for path, _, _, _ in cases if path != winner)
@@ -698,21 +705,32 @@ def plot_packing_results(args, configs):
         trace = workload.parent.name == "synthetic_trace"
         directory = workload.parent if trace else workload
         for mode in modes:
-            label = mode
+            label = "No packing" if mode == "baseline" else mode
             if fixed:
                 label = "Fixed Target" if trace else f"Fixed Target ({path.parent.name})"
             comparisons[directory][label][workload.name] = json.loads((path.parent / f"{mode}.json").read_text())
 
     for directory, series in comparisons.items():
+        anchors = series["anchor"]
         fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), layout="constrained")
-        for ax, key, unit in zip(axes, ("e2e_ms_per_step", "samples_per_second"), ("Step time (ms)", "Videos/s")):
+        for label, mixtures in series.items():
+            seconds, normalized = [], []
+            for mix, row in mixtures.items():
+                anchor = anchors[mix]
+                if (row["workload_digest"], row["samples"]) != (anchor["workload_digest"], anchor["samples"]):
+                    raise ValueError(f"{label} and Anchor measured different inputs for {directory}/{mix}.")
+                seconds.append(row["makespan_seconds"])
+                normalized.append(seconds[-1] / anchor["makespan_seconds"])
+            for ax, values in zip(axes, (seconds, normalized)):
+                if directory.name == "synthetic_trace":
+                    ax.plot(list(mixtures), values, "o-", label=label)
+                else:
+                    ax.barh(label, values[0])
+        for ax, unit in zip(axes, ("Makespan (s)", "Normalized makespan (Anchor = 1)")):
             if directory.name == "synthetic_trace":
-                for label, mixtures in series.items():
-                    ax.plot(list(mixtures), [row[key] for row in mixtures.values()], "o-", label=label)
                 ax.tick_params(axis="x", labelrotation=35)
                 ax.set(xlabel="Video length mixture (long / medium / short)", ylabel=unit)
             else:
-                ax.barh(list(series), [points[directory.name][key] for points in series.values()])
                 ax.set_xlabel(unit)
         if directory.name == "synthetic_trace":
             axes[-1].legend(fontsize="small")

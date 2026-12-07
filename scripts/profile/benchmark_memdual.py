@@ -1,5 +1,6 @@
 """Benchmark Wan offline training with KVF and Anchor Batching."""
 
+import hashlib
 import json
 import math
 import os
@@ -50,6 +51,10 @@ class BenchmarkConfig:
 
     mode: Literal["baseline", "kvf", "anchor", "combined", "spfhp", "bfd"] = "combined"
     tune_fixed_target: bool = False
+    measure_makespan: Optional[bool] = field(
+        default=None,
+        metadata={"help": "Time a complete common DP-aligned cohort. Enabled by default for packing comparisons."},
+    )
     data_source: Literal["real", "synthetic", "metadata"] = "real"
     shuffle_real_samples: bool = False
     real_dataset_mix_path: str = ""
@@ -137,9 +142,14 @@ def configure_benchmark(args):
         raise ValueError("Fixed runtime target must be finite and positive.")
     if bench.fixed_target_runtime_ms is not None and (fixed_target is None or bench.fixed_target_runtime_ms <= 0):
         raise ValueError("A millisecond runtime budget requires a positive fixed packing target.")
-    if with_anchor or bench.mode in ("spfhp", "bfd") or fixed_target is not None:
+    packed = with_anchor or bench.mode in ("spfhp", "bfd") or fixed_target is not None
+    if bench.measure_makespan is None:
+        bench.measure_makespan = packed or args.data.anchor_batching is not None
+    if bench.tune_fixed_target:
+        bench.measure_makespan = True
+    if packed or bench.measure_makespan:
         if args.data.anchor_batching is None:
-            raise ValueError("Anchor or fixed-target packing needs data.anchor_batching calibration.")
+            raise ValueError("Packing and makespan experiments require data.anchor_batching calibration.")
     else:
         args.data.anchor_batching = None
 
@@ -343,20 +353,40 @@ class MemDualBenchmarkTrainer(DiTTrainer):
     def _plan_packed_rounds(self, lengths, dp_size, sp_size, config):
         args = self.base.args
         bench = args.benchmark
+        count = len(lengths)
+        if bench.measure_makespan:
+            # An unpacked reference needs one sample per replica. Select its
+            # complete DP rounds before any strategy can reorder the inputs.
+            count -= count % dp_size
+        selected = lengths[:count]
         if bench.mode in ("spfhp", "bfd"):
-            return capacity_rounds(lengths, config.max_pack_tokens, dp_size, sp_size, args.train.seed, bench.mode)
-        if bench.mode in ("anchor", "combined") or bench.fixed_target_runtime is None:
-            return super()._plan_packed_rounds(lengths, dp_size, sp_size, config)
-        if not bench.tune_fixed_target:
-            return _fixed_target_rounds(lengths, config, bench.fixed_target_runtime, dp_size, sp_size)
-        # Every candidate must time the same rows, even when the final DP round is short.
-        count = len(lengths) // dp_size * dp_size
-        rounds, tail = _fixed_target_rounds(lengths[:count], config, bench.fixed_target_runtime, dp_size, sp_size)
+            rounds, tail = capacity_rounds(
+                selected, config.max_pack_tokens, dp_size, sp_size, args.train.seed, bench.mode
+            )
+        elif bench.mode in ("anchor", "combined"):
+            rounds, tail = super()._plan_packed_rounds(selected, dp_size, sp_size, config)
+        elif bench.fixed_target_runtime is not None:
+            rounds, tail = _fixed_target_rounds(selected, config, bench.fixed_target_runtime, dp_size, sp_size)
+        else:
+            rounds = [[[i] for i in range(start, start + dp_size)] for start in range(0, count, dp_size)]
+            tail = []
+        if not bench.measure_makespan:
+            return rounds, tail
         if tail:
             packs = [pack for group in rounds for pack in group] + [[i] for i in tail]
             if align_packs(packs, dp_size):
-                raise RuntimeError("Fixed-target tuning lost samples from its DP-aligned input.")
+                raise RuntimeError("Could not complete the final DP round on the common workload.")
             rounds = [packs[i : i + dp_size] for i in range(0, len(packs), dp_size)]
+        if sorted(i for group in rounds for pack in group for i in pack) != list(range(count)):
+            raise RuntimeError("The makespan plan must cover each selected row exactly once.")
+        # Row order, seed and geometry identify generated videos across independently launched modes.
+        dataset = self.base.train_dataset
+        rows = dataset.indices[:count] if isinstance(dataset, Subset) else range(count)
+        signature = hashlib.sha256()
+        signature.update(str((bench.data_source, args.train.seed, asdict(bench.synthetic))).encode())
+        for index, length in zip(rows, selected, strict=True):
+            signature.update(f"{index},{length}\n".encode())
+        self.workload_digest = signature.hexdigest()
         return rounds, list(range(count, len(lengths)))
 
     def on_step_begin(self, micro_batches=None):
@@ -440,13 +470,14 @@ def _reserve_benchmark_kvf(trainer, bench):
 def run_benchmark(trainer, bench):
     """Measure an uninstrumented training window and optionally collect KVF waits."""
     total_steps = trainer.base.train_steps
-    steps = total_steps if bench.tune_fixed_target else bench.steps or total_steps
-    if steps > total_steps or bench.warmup_steps > total_steps or steps < 1:
+    steps = total_steps if bench.measure_makespan else bench.steps or total_steps
+    warmup_steps = min(bench.warmup_steps, total_steps) if bench.measure_makespan else bench.warmup_steps
+    if steps > total_steps or warmup_steps > total_steps or steps < 1:
         raise ValueError(f"The loader provides {total_steps} steps; adjust benchmark.steps or warmup_steps.")
 
-    if bench.warmup_steps:
+    if warmup_steps:
         with _benchmark_iterator(trainer) as iterator:
-            for _ in range(bench.warmup_steps):
+            for _ in range(warmup_steps):
                 trainer.train_step(iterator)
     trainer.samples = 0
     with _benchmark_iterator(trainer) as iterator:
@@ -475,6 +506,7 @@ def run_benchmark(trainer, bench):
                 "gpu_name": torch.cuda.get_device_name(),
             },
             nvshmem_kvf_symmetric_bytes(),
+            (len(trainer.anchor_lengths), trainer.workload_digest) if hasattr(trainer, "workload_digest") else None,
         ),
     )
     slowest_rank = max(range(len(rank_stats)), key=lambda rank: rank_stats[rank][0])
@@ -508,7 +540,7 @@ def run_benchmark(trainer, bench):
         "dp_size": parallel.dp_size,
         "ulysses_size": parallel.ulysses_size,
         "world_size": len(rank_stats),
-        "warmup_steps": bench.warmup_steps,
+        "warmup_steps": warmup_steps,
         "steps": steps,
         "samples": samples,
         "e2e_seconds": seconds,
@@ -517,6 +549,17 @@ def run_benchmark(trainer, bench):
         "e2e_ms_per_step": 1000 * seconds / steps,
         "samples_per_second": samples / seconds,
     }
+
+    if bench.measure_makespan:
+        identities = {stats[4] for stats in rank_stats if stats[4] is not None}
+        if len(identities) != 1:
+            raise RuntimeError("DP replicas planned different makespan workloads.")
+        available, digest = identities.pop()
+        expected = available - available % parallel.dp_size
+        if samples != expected:
+            raise RuntimeError(f"Timed {samples} videos, expected {expected} videos in the common workload.")
+        result.update(makespan_seconds=seconds, input_videos=available, excluded_tail=available - expected)
+        result["workload_digest"] = digest
 
     if rank == 0 and getattr(trainer, "anchor_sampler", None) is not None:
         # Whole-plan proxies computed outside the timed window. Sequences attend independently.

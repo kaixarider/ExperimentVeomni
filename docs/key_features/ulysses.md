@@ -703,7 +703,7 @@ metadata and trace runs replay the same modes, packing budgets and inputs
 as the original matrix, including Anchor + KVF (`combined`). Each accepted
 point runs three times by default (`--bandwidth-repeats N`), alternating
 bandwidth order between repetitions. Under `result/bandwidth-*/`, each
-workload plot shows median step time and samples/s with min–max bars.
+mixed-workload plot shows median makespan and videos/s with min–max bars. Fixed-duration KVF plots show step time and videos/s.
 `curves.csv` contains each repetition. Per-level directories retain the
 raw calibration trials, training logs and metrics JSON.
 
@@ -732,9 +732,7 @@ work to DP replicas.
   smallest remaining capacity that can hold each video. Inputs are whole
   videos that already fit the capacity. [Ding et al., §3.1](https://proceedings.mlr.press/v235/ding24f.html)
 
-To fill a final DP round the capacity-only baselines split multi-video packs
-when possible. If there are too few videos for another round, they omit the
-smallest tail packs. The completed packs are shuffled with the training seed,
+To fill a final DP round the capacity-only baselines split multi-video packs when needed. The completed packs are shuffled with the training seed,
 then consecutive packs are assigned to DP replicas. The packing-plan JSON
 reports videos covered and omitted, mean SP-rounded token fill, and mean
 over rounds of `max_rank(ΣL²) / mean_rank(ΣL²)` for unpadded video lengths.
@@ -745,13 +743,13 @@ and videos/s are measured separately.
 matrix times the four existing τ candidates on native bandwidth using the
 same full DP-aligned prefix of the workload and ordinary untimed warmup.
 Selection minimizes slowest-rank elapsed time for that fixed set of videos.
-The winner is then rerun with the ordinary measurement window and reused
+The winner is then rerun on the same full cohort and reused
 at every bandwidth point. The first candidate wins an exact tie.
 `fixed_target_selection.json` records the winner, candidate times and sample
 counts, with raw tuning logs under `fixed_target_tuning/`. A single custom
 τ bypasses tuning. Each model writes `metadata/packing_comparison.png` for
 the main experiment and `synthetic_trace/packing_comparison.png` for the trace mixtures. Both
-show step time and videos/s. The trace figure connects the chosen Fixed
+show makespan in seconds and makespan divided by Anchor’s makespan on the same videos. The trace figure connects the chosen Fixed
 Target for each mixture into one series.
 
 Each experiment writes one `<mode>.json` and a `<mode>.node<N>.log` for each node.
@@ -773,13 +771,11 @@ KVF pairs test larger CP groups that exceed the eight ranks available on one
 node. T2V uses CP 10 (five ranks per node), and TI2V uses CP 12 (six ranks per
 node). Each additional run uses DP 1, one video per optimizer step, and FSDP2
 within the Ulysses group. Its baseline and KVF run share the same topology and
-inputs. The full default matrix contains 144 runs, including the 16 additional
-fixed-length runs. Use `--skip-extra-kvf-cp` to run the main matrix only.
+inputs. Use `--skip-extra-kvf-cp` to run the main matrix only.
 Additional pairs are enabled on two-node launches when `--gpus-per-node`
 covers their rank count.
 
-Each run uses five warmup steps and 20 measured optimizer steps. The KVF-only mode also measures exposed waits in a separate
-20-step pass. Adjust the window with `--warmup-steps` and `--steps`.
+Fixed-duration experiments default to five warmup steps and 20 measured optimizer steps. Mixed-length experiments warm up for up to five steps, reset the iterator and time the full selected cohort. The KVF-only mode also measures exposed waits in a separate pass over the same window. Adjust warmup with `--warmup-steps`. For fixed-duration experiments, `--steps` sets the measurement window.
 For a short run, use `--warmup-steps 1 --steps 3`. Use `--dry-run`
 to validate inputs and write the workload configs without launching workers.
 If launching manually, omit `--peer` and run the same command on both
@@ -845,9 +841,18 @@ self-attention forward and backward matmuls as
 An individual sample above the target runs alone. The fixed-duration
 KVF pairs use fixed sample counts. Use `--fixed-target-runtime` to run
 one custom L² target. The result JSON records `fixed_target_runtime`
-and `fixed_target_runtime_ms` for the fixed-target runs. Compare
-samples per second alongside step time when the packing strategies
-process different numbers of videos per step.
+and `fixed_target_runtime_ms` for the fixed-target runs.
+
+For the packing comparison, select the same ordered prefix of input rows
+before scheduling. Its size is the largest multiple of DP that fits in the
+workload, so even No packing completes its last synchronized round. Each
+strategy must schedule every selected ID exactly once. Recover any scheduler
+tail by splitting packs to complete a final DP round. After warmup the iterator
+starts from the beginning. The last rank to finish the complete cohort
+determines `makespan_seconds`. The number of optimizer steps can differ.
+Results record the measured sample count, excluded tail count and a digest of
+the ordered inputs. Both raw and Anchor-normalized plots require matching
+cohorts. Planning time is outside the training makespan.
 
 - E2E time is the maximum rank wall time over a complete measurement window
   of `DiTTrainer.train_step` calls. It includes data loading, the SP broadcast,
@@ -862,8 +867,6 @@ process different numbers of videos per step.
   are a diagnostic for individual streams. Switch this pass off with
   `--benchmark.measure_exposed_wait false`, or enable it in combined mode.
 - Rank zero saves JSON with topology, measured steps, sample count, wall time,
-  and samples per second. Compare samples per second when the modes pack
-  different numbers of videos per step. Set `--benchmark.steps 0` to time a
-  full epoch, and check the sample counts for any tail dropped by either
-  packing policy. Benchmark flags select the window independently of
+  and samples per second. For a diagnostic step window, set
+  `--benchmark.measure_makespan false` and `--benchmark.steps N`. Benchmark flags select the window independently of
   `train.max_steps`.
