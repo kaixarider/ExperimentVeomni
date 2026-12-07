@@ -1164,6 +1164,12 @@ def main():
     if not args.skip_bandwidth:
         appendix = []
         for config, modes, cp, dp in configs:
+            rel_parts = config.parent.relative_to(args.out_dir).parts
+            if len(rel_parts) >= 2 and rel_parts[1] == "synthetic_short_skew":
+                continue
+            modes = tuple(m for m in modes if not m.endswith(("-random", "-cost")))
+            if not modes:
+                continue
             if config.parent.parent.name.startswith("synthetic_fixed") and "baseline-sync" not in modes:
                 modes = ("baseline-sync", *modes)
             appendix.append((config, modes, cp, dp))
