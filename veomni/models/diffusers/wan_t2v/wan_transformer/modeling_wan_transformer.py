@@ -22,6 +22,8 @@ from transformers.modeling_outputs import ModelOutput
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.attention.kvf import can_use_wan_flash_attention, dense_flash_attention
+from veomni.ops.kernels.rms_norm.standard import eager as _eager_rms_norm
+from veomni.ops.registry import OpEntry, SavedState
 
 from .....distributed.parallel_state import get_parallel_state
 from .....distributed.sequence_parallel import (
@@ -163,6 +165,38 @@ def _wan_apply_rotary(
     return out.type_as(hidden_states)
 
 
+def _wan_rms_norm_forward(x: torch.Tensor, weight: torch.Tensor, *, eps: float) -> tuple[torch.Tensor, SavedState]:
+    """Match torch.nn.RMSNorm's fused ATen CUDA kernel inside async_ulysses_qkv."""
+    if not x.is_cuda or x.numel() == 0:
+        return _eager_rms_norm.forward(x, weight, eps=eps)
+    norm_shape = (weight.numel(),)
+    x_contig = x.contiguous()
+    w_contig = weight.contiguous()
+    out, rstd = torch.ops.aten._fused_rms_norm(x_contig, norm_shape, w_contig, eps)
+    return out, SavedState((x_contig, w_contig, rstd), norm_shape)
+
+
+def _wan_rms_norm_backward(grad_output: torch.Tensor, saved: SavedState) -> tuple[torch.Tensor, torch.Tensor]:
+    if not isinstance(saved.metadata, tuple):
+        return _eager_rms_norm.backward(grad_output, saved)
+    x, weight, rstd = saved.tensors
+    dx, dw = torch.ops.aten._fused_rms_norm_backward(
+        grad_output.contiguous(), x, saved.metadata, rstd, weight, (True, True)
+    )
+    return dx, dw
+
+
+_WAN_ATEN_RMS_NORM = OpEntry(
+    op="rms_norm",
+    variant="standard",
+    impl="aten_fused",
+    description="Fused ATen RMSNorm matching torch.nn.RMSNorm",
+    forward=_wan_rms_norm_forward,
+    backward=_wan_rms_norm_backward,
+    wrapper=None,
+)
+
+
 class WanSPAttnProcessor(WanAttnProcessor):
     """Video self-attn / text cross-attn through the interned ``attention`` kernel."""
 
@@ -254,6 +288,7 @@ class WanSPAttnProcessor(WanAttnProcessor):
             group=group,
             norm_type="rmsnorm",
             eps=attn.norm_q.eps,
+            rms_norm=_WAN_ATEN_RMS_NORM,
         )
         heads_per_rank = attn.heads // parallel.ulysses_size
         query, key, value = (tensor.unflatten(-1, (heads_per_rank, -1)) for tensor in (query, key, value))
