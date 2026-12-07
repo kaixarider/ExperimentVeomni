@@ -41,6 +41,7 @@ except ImportError:
 
 
 logger = logging.get_logger(__name__)
+_BUCKET_KEY_MASK = ContextVar("wan_bucket_key_mask", default=None)
 _PACKED_SHARD_LENGTHS: ContextVar[tuple[int, ...]] = ContextVar("wan_packed_shard_lengths", default=())
 
 
@@ -181,9 +182,14 @@ class WanSPAttnProcessor(WanAttnProcessor):
         skip_ulysses: bool,
         query_length: int | None = None,
         key_length: int | None = None,
+        video_self_attention: bool = False,
     ) -> torch.Tensor:
+        bucket_mask = _BUCKET_KEY_MASK.get() if video_self_attention else None
+        if bucket_mask is not None:
+            # FA2 unpads a (batch, tokens) mask. SDPA broadcasts over heads and queries.
+            attention_mask = bucket_mask if self._use_flash else bucket_mask[:, None, None, :]
         kwargs = {}
-        if self._use_flash:
+        if self._use_flash and bucket_mask is None:
             kwargs = _get_wan_full_sequence_varlen_kwargs(
                 query, key, value, query_length=query_length, key_length=key_length
             )
@@ -237,7 +243,7 @@ class WanSPAttnProcessor(WanAttnProcessor):
         if self._use_flash:
             _assert_wan_flash_attention_bf16(query, key, value, attn)
         module = WanAttentionKernelModule(self.config, attn)
-        output = self._run_attention(module, query, key, value, skip_ulysses=True)
+        output = self._run_attention(module, query, key, value, skip_ulysses=True, video_self_attention=True)
         output = self.async_out(
             output.flatten(2, 3).to(attn.to_out[0].weight.dtype),
             attn.to_out[0].weight,
@@ -418,6 +424,7 @@ class WanSPAttnProcessor(WanAttnProcessor):
             value,
             attention_mask=attention_mask,
             skip_ulysses=True,
+            video_self_attention=not is_cross_attention,
         )
         if use_sp:
             hidden_states_out = F.pad(hidden_states_out, (0, 0, 0, 0, 0, padded_seq_len - hidden_states_out.shape[1]))
@@ -436,7 +443,7 @@ class WanSPAttnProcessor(WanAttnProcessor):
         return hidden_states_out
 
 
-def _wan_block_ckpt_wrapper(block, shard_lengths=()):
+def _wan_block_ckpt_wrapper(block, shard_lengths=(), bucket_mask=None):
     """Return a callable compatible with VeOmni's gradient checkpointing.
 
     VeOmni's ``_gradient_checkpointing_func`` passes an ``early_stop`` kwarg that
@@ -445,13 +452,14 @@ def _wan_block_ckpt_wrapper(block, shard_lengths=()):
     """
 
     def custom_forward(*args, early_stop=None, **kwargs):
-        if not shard_lengths:
+        if not shard_lengths and bucket_mask is None:
             return block(*args, **kwargs)
-        token = _PACKED_SHARD_LENGTHS.set(shard_lengths)
+        state = _PACKED_SHARD_LENGTHS if shard_lengths else _BUCKET_KEY_MASK
+        token = state.set(shard_lengths if shard_lengths else bucket_mask)
         try:
             return block(*args, **kwargs)
         finally:
-            _PACKED_SHARD_LENGTHS.reset(token)
+            state.reset(token)
 
     return custom_forward
 
@@ -550,10 +558,16 @@ def _prepare_wan_sample(
     return hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, temb, grid
 
 
-def _run_wan_blocks(self, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, shard_lengths=()):
+def _run_wan_blocks(
+    self, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, shard_lengths=(), bucket_mask=None
+):
     checkpointing = torch.is_grad_enabled() and self.gradient_checkpointing
     for block in self.blocks:
-        forward = _wan_block_ckpt_wrapper(block, shard_lengths) if checkpointing or shard_lengths else block
+        forward = (
+            _wan_block_ckpt_wrapper(block, shard_lengths, bucket_mask)
+            if checkpointing or shard_lengths or bucket_mask is not None
+            else block
+        )
         if checkpointing:
             hidden_states = self._gradient_checkpointing_func(
                 forward, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb
@@ -618,6 +632,53 @@ def WanTransformer3DModel_forward(
     )
     hidden_states = _run_wan_blocks(self, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb)
     return _finish_wan_sample(self, hidden_states, temb, grid)
+
+
+def _forward_wan_bucket(self, samples):
+    # Pad only time. Each clip occupies one dense batch row and all spatial
+    # grids and conditioning shapes within a bucket are identical.
+    videos, timesteps, contexts, image_contexts, image_latents, masks = zip(*samples)
+    frames = [x.size(2) for x in videos]
+    longest = max(frames)
+    pt, ph, pw = self.config.patch_size
+    if any(x.size(0) != 1 or x.shape[3:] != videos[0].shape[3:] or x.size(2) % pt for x in videos):
+        raise ValueError("A bucket requires one patch-aligned clip per row and a common spatial grid.")
+    spatial = (videos[0].size(3) // ph) * (videos[0].size(4) // pw)
+    lengths = [f // pt * spatial for f in frames]
+
+    def video_batch(tensors):
+        if tensors[0] is None:
+            return None
+        return torch.cat(
+            [F.pad(x, (0, 0, 0, 0, 0, longest - f)) if f != longest else x for x, f in zip(tensors, frames)]
+        )
+
+    max_tokens = max(lengths)
+    timestep = torch.cat(
+        [F.pad(t, (0, max_tokens - n)) if t.ndim == 2 and n != max_tokens else t for t, n in zip(timesteps, lengths)]
+    )
+    image_context = torch.cat(image_contexts) if image_contexts[0] is not None else None
+    hidden, context, projection, positions, temb, grid = _prepare_wan_sample(
+        self,
+        video_batch(videos),
+        timestep,
+        torch.cat(contexts),
+        image_context,
+        video_batch(image_latents),
+        video_batch(masks),
+    )
+    bucket_mask = None
+    if min(lengths) != max_tokens:
+        # Aligned backing storage also enables memory-efficient CUDA SDPA for
+        # a key length that is not itself a multiple of eight.
+        valid = (
+            torch.arange((max_tokens + 7) // 8 * 8, device=hidden.device)
+            < torch.tensor(lengths, device=hidden.device)[:, None]
+        )
+        bucket_mask = valid[:, :max_tokens]
+    hidden = _run_wan_blocks(self, hidden, context, projection, positions, bucket_mask=bucket_mask)
+    output = _finish_wan_sample(self, hidden, temb, grid)
+    return [output[i : i + 1, :, :f] for i, f in enumerate(frames)]
 
 
 def _forward_wan_pack(self, samples):
@@ -710,6 +771,7 @@ class WanTransformer3DModel(PreTrainedModel, _WanTransformerInitShim):
         mask: torch.Tensor | list[torch.Tensor] | None = None,
         loss_start_frame: int | list[int] = 0,
         pack_samples: bool = False,
+        batch_videos: bool = False,
     ):
         if not isinstance(hidden_states, list):
             latents = [latents]
@@ -738,7 +800,11 @@ class WanTransformer3DModel(PreTrainedModel, _WanTransformerInitShim):
             )
             for i, (hs, ts, enc_hs) in enumerate(zip(hidden_states, timestep, encoder_hidden_states))
         ]
-        if pack_samples and len(samples) > 1:
+        if batch_videos and pack_samples:
+            raise ValueError("Choose one layout per microbatch: dense video rows or sequence packing.")
+        if batch_videos and len(samples) > 1:
+            predictions = _forward_wan_bucket(self, samples)
+        elif pack_samples and len(samples) > 1:
             predictions = _forward_wan_pack(self, samples)
         else:
             predictions = [_WanTransformer3DModel.forward(self, *sample) for sample in samples]

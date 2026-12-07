@@ -14,7 +14,7 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
   --single-cross-node-group
                        Put all ranks on both nodes in one Ulysses group with DP 1.
   --master-port N      First rendezvous port. Default: 29500 (or MASTER_PORT).
-  --modes LIST         Comma-separated modes. Default: baseline,kvf,anchor,combined,spfhp,bfd.
+  --modes LIST         Comma-separated modes. Default: baseline,kvf,anchor,combined,spfhp,bfd,bucketing.
                        Also accepts baseline-sync and anchor-sync.
   --nvshmem-symmetric-size SIZE
                        Heap per GPU. Default: NVSHMEM_SYMMETRIC_SIZE or 6G.
@@ -52,7 +52,7 @@ single_cross_node_group=0
 node_rank=${NODE_RANK:-0}
 master_addr=${MASTER_ADDR:-}
 master_port=${MASTER_PORT:-29500}
-modes=baseline,kvf,anchor,combined,spfhp,bfd
+modes=baseline,kvf,anchor,combined,spfhp,bfd,bucketing
 nvshmem_symmetric_size=${NVSHMEM_SYMMETRIC_SIZE:-6G}
 out_dir=result/single
 python_bin=$(command -v python || true)
@@ -113,7 +113,7 @@ IFS=, read -r -a cases <<< "$modes"
 (("${#cases[@]}" > 0 && master_port + ${#cases[@]} - 1 <= 65535)) || fail "Invalid modes or port range."
 for mode in "${cases[@]}"; do
     case "$mode" in
-        baseline|kvf|anchor|combined|spfhp|bfd|baseline-sync|anchor-sync) ;;
+        baseline|kvf|anchor|combined|spfhp|bfd|bucketing|baseline-sync|anchor-sync) ;;
         *) fail "Unknown benchmark mode: $mode" ;;
     esac
 done

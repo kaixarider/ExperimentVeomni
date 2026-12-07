@@ -1,6 +1,7 @@
 """Capacity-only offline packing baselines for the Wan experiments."""
 
 import heapq
+import math
 import random
 from bisect import bisect_left, insort
 from collections import defaultdict
@@ -92,6 +93,57 @@ def capacity_rounds(lengths, budget, dp_size, sp_size, seed, mode):
     dropped = align_packs(packs, dp_size)
     random.Random(seed).shuffle(packs)
     return [packs[i : i + dp_size] for i in range(0, len(packs), dp_size)], dropped
+
+
+def bucket_rounds(lengths, geometries, width, config, dp_size, sp_size, seed):
+    """Form homogeneous dense batches and assign shuffled whole microbatches to DP."""
+    if width < 1 or not lengths:
+        raise ValueError("Bucketing requires a positive frame interval and a nonempty cohort.")
+    a, b, c = config.runtime_coefficients
+    longest = max(lengths)
+    reference = (a * longest + b) * longest + c
+    buckets = defaultdict(list)
+    for i, (length, geometry) in enumerate(zip(lengths, geometries, strict=True)):
+        height, spatial_width, *_ = geometry  # post-patch spatial dimensions
+        area = height * spatial_width
+        if length < 1 or area < 1 or length % area:
+            raise ValueError("Video length must match its post-patch spatial grid.")
+        buckets[geometry, (length // area - 1) // width].append(i)
+
+    batches = []
+    limits, profiles = {}, []
+    for (geometry, interval), rows in buckets.items():
+        size = max(lengths[i] for i in rows)
+        padded = math.ceil(size / sp_size) * sp_size
+        if padded > config.max_pack_tokens:
+            raise ValueError("A video exceeds the SP-rounded memory budget.")
+        runtime = (a * size + b) * size + c
+        batch_size = max(1, min(config.max_pack_tokens // padded, math.floor(reference / runtime)))
+        for i in rows:
+            limits[i] = batch_size
+        batches.extend(rows[i : i + batch_size] for i in range(0, len(rows), batch_size))
+        profiles.append(
+            dict(grid=geometry, temporal_bin=interval, videos=len(rows), max_tokens=size, batch_size=batch_size)
+        )
+    tails = sum(len(batch) < limits[batch[0]] for batch in batches)
+    dropped = align_packs(batches, dp_size)
+    random.Random(seed).shuffle(batches)
+    rounds = [batches[i : i + dp_size] for i in range(0, len(batches), dp_size)]
+    return (
+        rounds,
+        dropped,
+        dict(
+            bucket_width_temporal_patches=width,
+            reference_tokens=longest,
+            reference_runtime=reference,
+            buckets=profiles,
+            partial_batches_before_dp_alignment=tails,
+            partial_batches=sum(len(batch) < limits[batch[0]] for batch in batches),
+            microbatches=len(batches),
+            padded_video_tokens=sum(len(batch) * max(lengths[i] for i in batch) for batch in batches),
+            video_tokens=sum(lengths[i] for batch in batches for i in batch),
+        ),
+    )
 
 
 def packing_plan_stats(rounds, lengths, sp_size, budget):

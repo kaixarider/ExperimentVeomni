@@ -601,6 +601,10 @@ class DiTTrainer:
         num_items = len(batch[keys[0]])
         return [{k: batch[k][idx] for k in keys} for idx in range(num_items)]
 
+    def _configure_video_batch(self, micro_batch):
+        if self.base.args.data.anchor_batching is not None:
+            micro_batch["pack_samples"] = True
+
     def forward_backward_step(self, micro_batch: Dict[str, torch.Tensor]) -> tuple:
         micro_batch = self.preforward(micro_batch)
         if self.training_task == "online_training" or self.training_task == "offline_embedding":
@@ -617,8 +621,7 @@ class DiTTrainer:
         with torch.no_grad():
             micro_batch = self.condition_model.process_condition(**micro_batch)
 
-        if self.base.args.data.anchor_batching is not None:
-            micro_batch["pack_samples"] = True
+        self._configure_video_batch(micro_batch)
         with use_parallel_state(self.base.model.parallel_state), self.base.model_fwd_context:
             outputs = self.base.model(**micro_batch)
 

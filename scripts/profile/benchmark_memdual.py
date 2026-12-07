@@ -8,6 +8,7 @@ import random
 import socket
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from itertools import repeat
 from pathlib import Path
 from statistics import mean
 from time import perf_counter
@@ -17,7 +18,7 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset, Subset
 
-from scripts.profile.memdual_packing import align_packs, capacity_rounds, packing_plan_stats
+from scripts.profile.memdual_packing import align_packs, bucket_rounds, capacity_rounds, packing_plan_stats
 from scripts.profile.run_memdual_matrix import REFERENCE_GPU
 from veomni.arguments import parse_args
 from veomni.distributed.parallel_state import use_parallel_state
@@ -49,7 +50,8 @@ class SyntheticDataConfig:
 class BenchmarkConfig:
     """Select the MemDual ablation and measurement window."""
 
-    mode: Literal["baseline", "kvf", "anchor", "combined", "spfhp", "bfd"] = "combined"
+    mode: Literal["baseline", "kvf", "anchor", "combined", "spfhp", "bfd", "bucketing"] = "combined"
+    bucket_width: int = field(default=8, metadata={"help": "Temporal patch frames per dense video bucket."})
     tune_fixed_target: bool = False
     measure_makespan: Optional[bool] = field(
         default=None,
@@ -88,7 +90,7 @@ class BenchmarkArguments(VeOmniDiTArguments):
 def configure_benchmark(args):
     """Apply one ablation before constructing the training runtime."""
     bench = args.benchmark
-    if bench.mode not in ("baseline", "kvf", "anchor", "combined", "spfhp", "bfd"):
+    if bench.mode not in ("baseline", "kvf", "anchor", "combined", "spfhp", "bfd", "bucketing"):
         raise ValueError(f"Unknown benchmark mode {bench.mode!r}.")
     if bench.data_source not in ("real", "synthetic", "metadata"):
         raise ValueError(f"Unknown benchmark data source {bench.data_source!r}.")
@@ -132,7 +134,7 @@ def configure_benchmark(args):
     else:
         args.model.model_config["kvf_query_blocks"] = 0
 
-    if bench.mode in ("spfhp", "bfd"):
+    if bench.mode in ("spfhp", "bfd", "bucketing"):
         # The synthetic smoke config also contains a fixed target for its baseline.
         bench.fixed_target_runtime = bench.fixed_target_runtime_ms = None
     if bench.tune_fixed_target and (bench.mode != "baseline" or bench.fixed_target_runtime is None):
@@ -142,7 +144,7 @@ def configure_benchmark(args):
         raise ValueError("Fixed runtime target must be finite and positive.")
     if bench.fixed_target_runtime_ms is not None and (fixed_target is None or bench.fixed_target_runtime_ms <= 0):
         raise ValueError("A millisecond runtime budget requires a positive fixed packing target.")
-    packed = with_anchor or bench.mode in ("spfhp", "bfd") or fixed_target is not None
+    packed = with_anchor or bench.mode in ("spfhp", "bfd", "bucketing") or fixed_target is not None
     if bench.measure_makespan is None:
         bench.measure_makespan = packed or args.data.anchor_batching is not None
     if bench.tune_fixed_target:
@@ -359,7 +361,23 @@ class MemDualBenchmarkTrainer(DiTTrainer):
             # complete DP rounds before any strategy can reorder the inputs.
             count -= count % dp_size
         selected = lengths[:count]
-        if bench.mode in ("spfhp", "bfd"):
+        if bench.mode == "bucketing":
+            dataset = self.base.train_dataset
+            _, ph, pw = self.base.model.model_config.patch_size
+            if bench.data_source == "real":
+
+                def geometry(i):
+                    (row,) = dataset[i]
+                    h, w = row["latents"].shape[-2:]
+                    return (h // ph, w // pw, *row["context"].shape[1:])
+
+                geometries = map(geometry, range(count))
+            else:
+                geometries = repeat((dataset.height // ph, dataset.width // pw), count)
+            rounds, tail, self.bucket_plan = bucket_rounds(
+                selected, geometries, bench.bucket_width, config, dp_size, sp_size, args.train.seed
+            )
+        elif bench.mode in ("spfhp", "bfd"):
             rounds, tail = capacity_rounds(
                 selected, config.max_pack_tokens, dp_size, sp_size, args.train.seed, bench.mode
             )
@@ -388,6 +406,12 @@ class MemDualBenchmarkTrainer(DiTTrainer):
             signature.update(f"{index},{length}\n".encode())
         self.workload_digest = signature.hexdigest()
         return rounds, list(range(count, len(lengths)))
+
+    def _configure_video_batch(self, micro_batch):
+        if self.base.args.benchmark.mode == "bucketing":
+            micro_batch["batch_videos"] = True
+        else:
+            super()._configure_video_batch(micro_batch)
 
     def on_step_begin(self, micro_batches=None):
         """Count each offline sample once across its Ulysses group."""
@@ -528,7 +552,7 @@ def run_benchmark(trainer, bench):
         else "fixed_runtime"
         if bench.fixed_target_runtime is not None
         else bench.mode
-        if bench.mode in ("spfhp", "bfd")
+        if bench.mode in ("spfhp", "bfd", "bucketing")
         else "fixed_samples",
         "fixed_target_runtime": bench.fixed_target_runtime if not uses_anchor else None,
         "fixed_target_runtime_ms": bench.fixed_target_runtime_ms if not uses_anchor else None,
@@ -569,6 +593,9 @@ def run_benchmark(trainer, bench):
             parallel.sp_size,
             trainer.base.args.data.anchor_batching.max_pack_tokens,
         )
+
+    if rank == 0 and bench.mode == "bucketing":
+        result["bucket_plan"] = trainer.bucket_plan
 
     if bench.measure_exposed_wait:
         tracker = _ExposedWaits()

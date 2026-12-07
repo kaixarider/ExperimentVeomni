@@ -712,7 +712,7 @@ raw calibration trials, training logs and metrics JSON.
 The fixed-length pair uses one video per microbatch with async Ulysses
 for the baseline. The metadata KVF-only comparison also uses one video
 per microbatch for both KVF and its Async Ulysses baseline.
-For mixed-length workloads, `spfhp`, `bfd` and Fixed Target use the same
+For mixed-length workloads, `bucketing`, `spfhp`, `bfd` and Fixed Target use the same
 Async Ulysses attention backend as `anchor`. The end-to-end `combined` mode
 adds KVF to Anchor Batching. All packers use the same per-video SP-rounded
 token costs and limit. Videos retain their own attention boundaries.
@@ -724,6 +724,24 @@ but the 8K video contributes four times as much attention work under the
 ΣL² model. Neither packing rule accounts for this difference when assigning
 work to DP replicas.
 
+- **Compute-Aware Bucketing** (`bucketing`) forms dense video batches at a
+  common spatial grid and text shape. The default bucket spans eight temporal
+  patch frames. Set `--bucket-width` in the matrix or `--benchmark.bucket_width`
+  in a standalone run. Let `s` be the longest video in the bucket and use
+  the configured quadratic runtime model `R`. The batch limit is the smaller
+  of `floor(Smax / SP-rounded(s))` and `floor(R(longest cohort video) / R(s))`,
+  with a minimum of one. The default runtime model is `R(s) = s²`.
+  Keep each partial batch. Split batches when needed for a complete DP round,
+  then shuffle with the common training seed and assign consecutive batches
+  to DP ranks. Each video occupies its own batch row. The training forward
+  pads time to the longest video in that microbatch, masks padded keys and
+  computes the loss over each video's valid frames before averaging.
+  The JSON `bucket_plan` records each bucket's population, size limit,
+  partial batches before and after DP alignment, and real and padded video
+  token counts. The scheduler combines Open-Sora’s shape buckets with a
+  model-based dual limit inspired by AdaptiveLoad. [Open-Sora training
+  guide](https://github.com/hpcaitech/Open-Sora/blob/main/docs/train.md)
+  and [AdaptiveLoad](https://arxiv.org/abs/2605.17923).
 - **SPFHP** counts videos at each length and processes that histogram from
   longest to shortest. It extends the shortest feasible pack pattern in bulk
   and creates singleton patterns for the outstanding count when none fits.
@@ -827,8 +845,8 @@ fixed-length and trace-derived runs.
   videos. The length bins, per-bin random seeds, pack budget and long
   boundary stay fixed within a model. The default budget and boundary for
   this sweep derive from the configured maximum duration. Each mixture
-  tunes its own Fixed Target on the identical cohort used by Anchor, SPFHP,
-  BFD and No packing. In `synthetic_short_skew/packing_comparison.png`,
+  tunes its own Fixed Target on the identical cohort used by Anchor, Bucketing,
+  SPFHP, BFD and No packing. In `synthetic_short_skew/packing_comparison.png`,
   compare each baseline’s makespan divided by Anchor’s at each short-video
   share. A rising ratio indicates increasing relative benefit. Raw seconds
   across mixtures also reflect the change in total training work.

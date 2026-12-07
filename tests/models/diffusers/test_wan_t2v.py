@@ -72,8 +72,8 @@ def test_wan_t2v_condition_builds_from_registered_class_without_assets(monkeypat
     assert model.config.model_type == "WanTransformer3DConditionModel"
 
 
-@pytest.mark.parametrize("pack_samples", (False, True))
-def test_wan_t2v_public_training_forward_matches_official(monkeypatch, pack_samples):
+@pytest.mark.parametrize("layout", ("independent", "packed", "bucket"))
+def test_wan_t2v_public_training_forward_matches_official(monkeypatch, layout):
     """Compare ragged-sample predictions and mean sample loss through the public entry."""
     from veomni.models import get_model_class
 
@@ -86,13 +86,17 @@ def test_wan_t2v_public_training_forward_matches_official(monkeypatch, pack_samp
     config._set_ops_implementation(_sdpa_ops_config())
     ours = get_model_class(config)(config)
     ours.load_state_dict(official.state_dict())
+    shapes = [(2, 4, 4, 3, 250), (1, 4, 6, 5, 750)]
+    if layout == "bucket":
+        shapes[1] = (1, 4, 4, 3, 750)
+        ours.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     samples = [
         {
             "hidden_states": torch.randn(1, 4, frames, height, width, requires_grad=True),
             "timestep": torch.tensor([timestep]),
             "encoder_hidden_states": torch.randn(1, text_len, 32, requires_grad=True),
         }
-        for frames, height, width, text_len, timestep in [(2, 4, 4, 3, 250), (1, 4, 6, 5, 750)]
+        for frames, height, width, text_len, timestep in shapes
     ]
     ours_samples = [
         {key: value.detach().clone().requires_grad_(value.requires_grad) for key, value in sample.items()}
@@ -114,7 +118,8 @@ def test_wan_t2v_public_training_forward_matches_official(monkeypatch, pack_samp
             latents=None,
             **{key: [sample[key] for sample in ours_samples] for key in samples[0]},
             training_target=targets,
-            pack_samples=pack_samples,
+            pack_samples=layout == "packed",
+            batch_videos=layout == "bucket",
         )
         assert set(output.loss) == {"mse_loss"}
         assert len(output.predictions) == len(samples)

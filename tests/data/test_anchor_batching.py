@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from scripts.profile.memdual_packing import capacity_rounds, packing_plan_stats
+from scripts.profile.memdual_packing import bucket_rounds, capacity_rounds, packing_plan_stats
 from veomni.data.diffusion.anchor_batching import (
     AnchorBatchingConfig,
     AnchorStepSampler,
@@ -48,6 +48,23 @@ def test_capacity_baselines_preserve_samples_and_sp_budget_when_aligning_dp(mode
     stats = packing_plan_stats([[[0], [1, 2, 3, 4]]], [8, 2, 2, 2, 2], 1, 8)
     assert stats["mean_token_fill"] == 1
     assert stats["mean_dp_max_over_mean_sum_l2"] == pytest.approx(1.6)
+
+
+def test_compute_aware_bucket_limits_tails_and_sp_memory():
+    # For R(s)=s² and longest=12, s=8 is compute limited to 2, s=3 is memory limited to 6.
+    lengths = [12] * 3 + [8] * 4 + [3] * 8
+    config = AnchorBatchingConfig("unused", long_boundary=8, max_pack_tokens=24)
+    geometry = [(1, 1)] * len(lengths)
+    rounds, dropped, stats = bucket_rounds(lengths, geometry, 2, config, 3, 2, 42)
+    limits = {row["max_tokens"]: row["batch_size"] for row in stats["buckets"]}
+    assert limits == {12: 1, 8: 2, 3: 6}
+    assert not dropped
+    assert sorted(i for group in rounds for batch in group for i in batch) == list(range(15))
+    assert all(len(group) == 3 for group in rounds)
+    assert all(len({lengths[i] for i in batch}) == 1 for group in rounds for batch in group)
+    assert stats["partial_batches_before_dp_alignment"] == 1
+    assert stats["partial_batches"] > 1
+    assert bucket_rounds(lengths, geometry, 2, config, 3, 2, 42)[0] == rounds
 
 
 def test_makespan_covers_same_rows_across_packing_strategies():

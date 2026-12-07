@@ -24,7 +24,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXED_MODES = ("baseline", "kvf")
-ANCHOR_MODES = ("anchor", "combined", "spfhp", "bfd")
+ANCHOR_MODES = ("anchor", "combined", "spfhp", "bfd", "bucketing")
 FIXED_TARGET_MS = (50_000, 100_000, 150_000, 200_000)
 REFERENCE_GPU = "NVIDIA H800 80GB"
 H800_SXM_DENSE_BF16_FLOPS_PER_SECOND = 989.5e12
@@ -166,6 +166,7 @@ def parse_args():
         default=500,
         help="Number of rows per synthetic workload (default: 500).",
     )
+    parser.add_argument("--bucket-width", type=int, default=8, help="Temporal patch frames per compute-aware bucket.")
     parser.add_argument("--synthetic-latent-height", type=int, help="Override the 1080p-derived latent height.")
     parser.add_argument("--synthetic-latent-width", type=int, help="Override the 1080p-derived latent width.")
     parser.add_argument("--synthetic-context-tokens", type=int, default=512)
@@ -207,6 +208,8 @@ def parse_args():
         parser.error("--fixed-target-runtime must be finite and positive.")
     args.trace_ratios = list(dict.fromkeys(args.trace_ratios))
     ratios = args.trace_ratios + (list(SHORT_SKEW_RATIOS) if args.short_skew_sweep else [])
+    if args.bucket_width < 1:
+        parser.error("--bucket-width must be positive.")
     if args.synthetic_samples < 1 or any(args.synthetic_samples % sum(ratio) for ratio in ratios):
         parser.error("--synthetic-samples must be a positive multiple of each reduced trace ratio total.")
     args.extra_kvf_cp = {
@@ -483,6 +486,7 @@ def write_config(
         "data_source": "metadata" if metadata is not None else "synthetic",
         "metadata_path": metadata_path,
         "synthetic": synthetic,
+        "bucket_width": args.bucket_width,
         "warmup_steps": args.warmup_steps,
         "steps": args.steps,
         "measure_makespan": metadata is not None or trace_ratio is not None,
@@ -726,7 +730,7 @@ def plot_packing_results(args, configs):
         trace = workload.parent.name in ("synthetic_trace", "synthetic_short_skew")
         directory = workload.parent if trace else workload
         for mode in modes:
-            label = "No packing" if mode == "baseline" else mode
+            label = {"baseline": "No packing", "bucketing": "Compute-Aware Bucketing"}.get(mode, mode)
             if fixed:
                 label = "Fixed Target" if trace else f"Fixed Target ({path.parent.name})"
             comparisons[directory][label][workload.name] = json.loads((path.parent / f"{mode}.json").read_text())
