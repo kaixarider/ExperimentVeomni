@@ -23,6 +23,7 @@ from veomni.arguments import parse_args
 from veomni.data.diffusion.anchor_batching import plan_anchor_rounds
 from veomni.distributed.parallel_state import use_parallel_state
 from veomni.distributed.sequence_parallel.ulysses import observe_ulysses_waits
+from veomni.ops.kernels.attention.kvf import active_wan_flash_kernel_name, should_use_wan_fa3
 from veomni.ops.kernels.attention.kvf_nvshmem import (
     close_nvshmem_kvf,
     kvf_block_bytes,
@@ -299,8 +300,11 @@ class MemDualBenchmarkTrainer(DiTTrainer):
         args = self.base.args
         if args.train.local_rank == 0:
             gpu_name = torch.cuda.get_device_name(self.base.device)
+            kernel_name = active_wan_flash_kernel_name(self.base.device)
             print(
-                f"MemDual reference GPU: {REFERENCE_GPU} | CUDA GPU on {socket.gethostname()}: {gpu_name}", flush=True
+                f"MemDual reference GPU: {REFERENCE_GPU} | CUDA GPU on {socket.gethostname()}: {gpu_name} | "
+                f"Attention kernel: {kernel_name}",
+                flush=True,
             )
         if args.benchmark.data_source != "real":
             return SyntheticWanRuntime(args.model, "base", train=args.train)
@@ -487,6 +491,8 @@ def _reserve_benchmark_kvf(trainer, bench):
         return
     config = trainer.base.model.model_config
     parallel = trainer.base.model.parallel_state
+    device = torch.device("cuda", torch.cuda.current_device())
+    use_fa3 = should_use_wan_fa3(device)
 
     def required_bytes(batch, tokens):
         return kvf_block_bytes(
@@ -495,6 +501,7 @@ def _reserve_benchmark_kvf(trainer, bench):
             config.num_attention_heads,
             config.attention_head_dim,
             args.model_config["kvf_query_blocks"],
+            use_fa3=use_fa3,
         )
 
     if trainer.base.args.data.anchor_batching is not None:
@@ -587,7 +594,7 @@ def run_benchmark(trainer, bench):
         "fixed_target_runtime": bench.fixed_target_runtime if not uses_anchor else None,
         "fixed_target_runtime_ms": bench.fixed_target_runtime_ms if not uses_anchor else None,
         "attention": "kvf" if bench.mode in ("kvf", "combined") else bench.reference_attention,
-        "attention_kernel": "aten_flash_attention",
+        "attention_kernel": active_wan_flash_kernel_name(),
         "long_boundary": (
             trainer.base.args.data.anchor_batching.long_boundary
             if trainer.base.args.data.anchor_batching is not None
@@ -633,30 +640,37 @@ def run_benchmark(trainer, bench):
             trainer.anchor_lengths,
             parallel.sp_size,
             trainer.base.args.data.anchor_batching.max_pack_tokens,
+            trainer.base.args.data.anchor_batching.runtime_coefficients,
         )
 
     if rank == 0 and bench.mode == "bucketing":
         result["bucket_plan"] = trainer.bucket_plan
 
-    if bench.measure_exposed_wait:
+    measure_sync_ulysses_comm = (
+        bench.mode == "baseline" and bench.reference_attention == "ulysses" and parallel.ulysses_enabled
+    )
+    if bench.measure_exposed_wait or measure_sync_ulysses_comm:
         tracker = _ExposedWaits()
         elapsed_ms = count = 0
+        probe_steps = min(steps, 5) if measure_sync_ulysses_comm and not bench.measure_exposed_wait else steps
         with _benchmark_iterator(trainer) as iterator, observe_ulysses_waits(tracker):
-            for _ in range(steps):
+            for _ in range(probe_steps):
                 trainer.train_step(iterator)
                 step_ms, step_count = tracker.drain()
                 elapsed_ms += step_ms
                 count += step_count
         waited = [None] * dist.get_world_size()
-        dist.all_gather_object(waited, (elapsed_ms / steps, count))
+        dist.all_gather_object(waited, (elapsed_ms / probe_steps, count))
         waits, counts = zip(*waited, strict=True)
         if not sum(counts):
-            raise RuntimeError("No KVF Ulysses waits were observed.")
-        result["kvf_exposed_wait_ms_per_step"] = {
+            raise RuntimeError("No Ulysses communication events were observed.")
+        metric_key = "kvf_exposed_wait_ms_per_step" if bench.measure_exposed_wait else "ulysses_comm_ms_per_step"
+        count_key = "kvf_wait_count_per_rank" if bench.measure_exposed_wait else "ulysses_comm_count_per_rank"
+        result[metric_key] = {
             "mean_across_ranks": mean(waits),
             "max_across_ranks": max(waits),
         }
-        result["kvf_wait_count_per_rank"] = list(counts)
+        result[count_key] = list(counts)
     return result
 
 

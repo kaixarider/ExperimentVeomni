@@ -147,21 +147,70 @@ def bucket_rounds(lengths, geometries, width, config, dp_size, sp_size, seed):
     )
 
 
-def packing_plan_stats(rounds, lengths, sp_size, budget):
+def oracle_runtime_lower_bound(lengths, dp_size, sp_size, budget, runtime_coefficients=(1.0, 0.0, 0.0)) -> float:
+    """Compute a provable lower bound on synchronized DP makespan cost under dense-row memory budget."""
+    if not lengths or dp_size < 1:
+        return 0.0
+    a, b, c = runtime_coefficients
+    items = []
+    for length in lengths:
+        padded = (length + sp_size - 1) // sp_size * sp_size
+        runtime = (a * length + b) * length + c
+        items.append((padded, runtime))
+
+    total_work = sum(r for _, r in items)
+    lb_volume = total_work / dp_size
+
+    # Items with 2 * padded > budget cannot share a dense microbatch with any other item.
+    mandatory_singletons = sorted((r for m, r in items if 2 * m > budget), reverse=True)
+    if not mandatory_singletons:
+        return lb_volume
+
+    lb_singletons_only = sum(mandatory_singletons[0::dp_size])
+    if dp_size != 2:
+        return max(lb_volume, lb_singletons_only)
+
+    # For DP=2, any non-mandatory pack P with longest item j satisfies |P| <= floor(budget / m_j),
+    # so its runtime cannot exceed max_{2*m <= budget} floor(budget / m) * r.
+    packable = [(m, r) for m, r in items if 2 * m <= budget]
+    multi_cap = max(((budget // max(1, m)) * r for m, r in packable), default=0.0)
+    count = len(mandatory_singletons)
+    dp_bubble = [0.0] * (count + 1)
+    for idx in range(1, count + 1):
+        solo_gap = max(0.0, mandatory_singletons[idx - 1] - multi_cap)
+        best = dp_bubble[idx - 1] + solo_gap
+        if idx >= 2:
+            pair_gap = mandatory_singletons[idx - 2] - mandatory_singletons[idx - 1]
+            best = min(best, dp_bubble[idx - 2] + pair_gap)
+        dp_bubble[idx] = best
+    lb_dp2_matching = 0.5 * (total_work + dp_bubble[count])
+    return max(lb_volume, lb_singletons_only, lb_dp2_matching)
+
+
+def packing_plan_stats(rounds, lengths, sp_size, budget, runtime_coefficients=(1.0, 0.0, 0.0)):
     tokens = padded_tokens = max_padded_tokens = videos = packs = 0
     imbalances = []
+    a, b, c = runtime_coefficients
+    planned_runtime_cost = 0.0
+    scheduled_lengths = []
     for group in rounds:
         work = []
+        calibrated_work = []
         for pack in group:
             sizes = [lengths[i] for i in pack]
+            scheduled_lengths.extend(sizes)
             tokens += sum((length + sp_size - 1) // sp_size * sp_size for length in sizes)
             padded = len(pack) * ((max(sizes) + sp_size - 1) // sp_size * sp_size)
             padded_tokens += padded
             max_padded_tokens = max(max_padded_tokens, padded)
             work.append(sum(length * length for length in sizes))
+            calibrated_work.append(sum((a * length + b) * length + c for length in sizes))
             videos += len(pack)
             packs += 1
         imbalances.append(max(work) * len(work) / sum(work))
+        planned_runtime_cost += max(calibrated_work)
+    dp_size = len(rounds[0]) if rounds else 1
+    oracle_lb = oracle_runtime_lower_bound(scheduled_lengths, dp_size, sp_size, budget, runtime_coefficients)
     return dict(
         planned_videos=videos,
         omitted_videos=len(lengths) - videos,
@@ -171,4 +220,7 @@ def packing_plan_stats(rounds, lengths, sp_size, budget):
         max_dense_microbatch_tokens=max_padded_tokens,
         token_budget=budget,
         mean_dp_max_over_mean_sum_l2=sum(imbalances) / len(imbalances),
+        planned_runtime_cost=planned_runtime_cost,
+        oracle_runtime_lower_bound=oracle_lb,
+        plan_over_oracle_lb_ratio=(planned_runtime_cost / oracle_lb) if oracle_lb > 0 else 1.0,
     )

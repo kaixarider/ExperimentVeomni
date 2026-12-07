@@ -213,17 +213,22 @@ def test_ib_bandwidth_level_planning_and_validation():
         discover,
     )
 
-    # Single-NIC 2-node cluster automatically builds 3 levels using software contention.
+    # Single-NIC 2-node cluster automatically builds 4 levels using software contention.
     single_nic = [
         {"ib_ports": ["mlx5_0:1"], "ib_rates_gbps": [400.0], "ib_write_bw": True},
         {"ib_ports": ["mlx5_0:1"], "ib_rates_gbps": [400.0], "ib_write_bw": True},
     ]
     levels = build_ib_levels(single_nic)
-    assert [lvl.label for lvl in levels] == ["unthrottled", "contend-140Gbps", "contend-260Gbps"]
-    assert [lvl.contend_gbps for lvl in levels] == [0, 140, 260]
-    assert not levels[0].restricted and levels[1].restricted and levels[2].restricted
+    assert [lvl.label for lvl in levels] == [
+        "unthrottled",
+        "contend-100Gbps",
+        "contend-200Gbps",
+        "contend-300Gbps",
+    ]
+    assert [lvl.contend_gbps for lvl in levels] == [0, 100, 200, 300]
+    assert not levels[0].restricted and all(lvl.restricted for lvl in levels[1:])
 
-    # Multi-NIC cluster uses pure HCA rail stepping without contention.
+    # 4-NIC cluster steps rails down and optionally adds 1-rail contention for a 4th operating point.
     four_nic = [
         {"ib_ports": [f"mlx5_{i}:1" for i in range(4)], "ib_rates_gbps": [400.0] * 4, "ib_write_bw": False},
         {"ib_ports": [f"mlx5_{i}:1" for i in range(4)], "ib_rates_gbps": [400.0] * 4, "ib_write_bw": False},
@@ -231,6 +236,16 @@ def test_ib_bandwidth_level_planning_and_validation():
     rail_levels = build_ib_levels(four_nic)
     assert [(lvl.label, lvl.rails, lvl.contend_gbps) for lvl in rail_levels] == [
         ("all", "all", 0),
+        ("2-rails", "2", 0),
+        ("1-rail", "1", 0),
+    ]
+    eight_nic = [
+        {"ib_ports": [f"mlx5_{i}:1" for i in range(8)], "ib_rates_gbps": [400.0] * 8, "ib_write_bw": False},
+        {"ib_ports": [f"mlx5_{i}:1" for i in range(8)], "ib_rates_gbps": [400.0] * 8, "ib_write_bw": False},
+    ]
+    assert [(lvl.label, lvl.rails, lvl.contend_gbps) for lvl in build_ib_levels(eight_nic)] == [
+        ("all", "all", 0),
+        ("4-rails", "4", 0),
         ("2-rails", "2", 0),
         ("1-rail", "1", 0),
     ]
@@ -291,3 +306,96 @@ def test_kvf_block_ablation_heap_safety_filter():
     )
     filtered = _feasible_kvf_blocks(args_5g, t2v, max_tokens_35s, 8)
     assert 3 not in filtered and 5 in filtered
+
+
+def test_physical_fixed_targets_and_oracle_lower_bound(monkeypatch):
+    from pathlib import Path
+
+    from scripts.profile.run_memdual_matrix import WanModel, compute_physical_fixed_targets
+    from veomni.ops.kernels.attention import kvf as kvf_mod
+
+    args = SimpleNamespace(
+        synthetic_latent_height=None,
+        synthetic_latent_width=None,
+        synthetic_context_tokens=512,
+        synthetic_samples=100,
+        trace_max_seconds=35,
+        max_pack_tokens=None,
+    )
+    for kind, spatial, layers, hidden, heads in (
+        ("t2v", 8, 40, 5120, 40),
+        ("ti2v", 16, 30, 3072, 24),
+    ):
+        model = WanModel(
+            kind=kind,
+            pipeline=Path("."),
+            transformer=Path("."),
+            patch_size=(1, 2, 2),
+            vae_temporal_factor=4,
+            vae_spatial_factor=spatial,
+            rope_max_seq_len=1024,
+            hidden_size=hidden,
+            num_layers=layers,
+            num_attention_heads=heads,
+            attention_head_dim=128,
+        )
+        targets = compute_physical_fixed_targets(
+            args,
+            model,
+            "synthetic_trace/L1_M3_S6",
+            8,
+            trace_ratio=(1, 3, 6),
+            calibration=(400_000, [1.0, 0.0, 0.0]),
+        )
+        labels = [name for name, _, _ in targets]
+        values = [val for _, val, _ in targets]
+        assert labels == ["low_mem_wall", "mid_25pct", "mid_55pct", "high_max_seq"]
+        assert values == sorted(values) and len(set(values)) == 4
+        # Low regime (~9% of S_max^2) must sit strictly below High regime (S_max^2) on both T2V and TI2V.
+        assert 0.05 < values[0] / values[-1] < 0.25
+
+    # Verify Oracle Lower Bound never exceeds any feasible DP=2 schedule's planned runtime cost.
+    lengths = [16, 15, 10, 4, 3, 3, 2, 2, 2, 2]
+    config = AnchorBatchingConfig("unused", long_boundary=10, max_pack_tokens=16, window_size=16)
+    anchor_rounds, _ = plan_anchor_rounds(lengths, 2, 2, config, dense_shapes=[(1, 1)] * len(lengths))
+    spfhp_rounds, _ = capacity_rounds(lengths, 16, 2, 2, 42, "spfhp", [(1, 1)] * len(lengths))
+    anchor_stats = packing_plan_stats(anchor_rounds, lengths, 2, 16, config.runtime_coefficients)
+    spfhp_stats = packing_plan_stats(spfhp_rounds, lengths, 2, 16, config.runtime_coefficients)
+    assert anchor_stats["plan_over_oracle_lb_ratio"] >= 1.0 - 1e-9
+    assert spfhp_stats["plan_over_oracle_lb_ratio"] >= 1.0 - 1e-9
+
+    # Verify Hopper SM90+ -> FA3 and Ampere SM80 -> FA2 dispatch contract without touching GPUs.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (8, 0))
+    monkeypatch.setenv("VEOMNI_WAN_FLASH_BACKEND", "auto")
+    assert not kvf_mod.should_use_wan_fa3("cuda:0")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+    monkeypatch.setattr(kvf_mod, "_load_fa3_ops", lambda: ("fwd", "bwd"))
+    assert kvf_mod.should_use_wan_fa3("cuda:0")
+    monkeypatch.setenv("VEOMNI_WAN_FLASH_BACKEND", "fa2")
+    assert not kvf_mod.should_use_wan_fa3("cuda:0")
+
+    # Verify _bind_signature_runner maps all dense & varlen FA3 arguments accurately across FA3 signatures.
+    def fake_fa3_fwd(
+        q, k, v, k_new, v_new, qv, out, cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new,
+        seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, page_table, kv_batch_idx, leftpad_k,
+        rotary_cos, rotary_sin, seqlens_rotary, q_descale, k_descale, v_descale,
+        softmax_scale, causal, window_size=(-1, -1), attention_chunk=0, softcap=0.0, sm_margin=0,
+    ):
+        return (q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, causal, window_size)
+
+    def fake_fa3_bwd(
+        dout, q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, sequed_q, sequed_k,
+        max_seqlen_q, max_seqlen_k, dq, dk, dv, softmax_scale, causal,
+        window_size=(-1, -1), softcap=0.0, deterministic=False, sm_margin=0,
+    ):
+        return (dout, softmax_lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, dq, dk, dv, softmax_scale, causal)
+
+    fwd_runner = kvf_mod._bind_signature_runner(fake_fa3_fwd)
+    bwd_runner = kvf_mod._bind_signature_runner(fake_fa3_bwd)
+    assert fwd_runner({"q": "Q", "k": "K", "v": "V", "cu_seqlens_q": "CQ", "cu_seqlens_k": "CK", "max_seqlen_q": 16, "max_seqlen_k": 32, "softmax_scale": 0.125, "causal": False}) == (
+        "Q", "K", "V", "CQ", "CK", 16, 32, 0.125, False, (-1, -1)
+    )
+    assert bwd_runner({"dout": "DO", "q": "Q", "k": "K", "v": "V", "out": "O", "softmax_lse": "LSE", "cu_seqlens_q": None, "cu_seqlens_k": None, "max_seqlen_q": None, "max_seqlen_k": None, "dq": "DQ", "dk": "DK", "dv": "DV", "softmax_scale": 0.125, "causal": False}) == (
+        "DO", "LSE", None, None, None, None, "DQ", "DK", "DV", 0.125, False
+    )

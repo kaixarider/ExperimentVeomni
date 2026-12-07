@@ -111,30 +111,52 @@ def build_ib_levels(inventory: list[dict], contention_gbps: list[int] | None = N
             levels.append(IBLevel(f"1-rail-contend-{rate}Gbps", "1", rate, restricted=True))
         return levels
 
-    if rails >= 3:
-        half = (rails + 1) // 2
-        return [
+    if rails >= 4:
+        half = rails // 2
+        quarter = max(2, rails // 4)
+        levels = [
             IBLevel("all", "all", 0, restricted=False),
             IBLevel(f"{half}-rails", str(half), 0, restricted=True),
+        ]
+        if quarter < half:
+            levels.append(IBLevel(f"{quarter}-rails", str(quarter), 0, restricted=True))
+        levels.append(IBLevel("1-rail", "1", 0, restricted=True))
+        if len(levels) < 4 and has_contender:
+            mid = max(10, round(0.50 * first_rate))
+            levels.append(IBLevel(f"1-rail-contend-{mid}Gbps", "1", mid, restricted=True))
+        return levels
+
+    if rails == 3:
+        levels = [
+            IBLevel("all", "all", 0, restricted=False),
+            IBLevel("2-rails", "2", 0, restricted=True),
             IBLevel("1-rail", "1", 0, restricted=True),
         ]
-
-    if rails == 2:
-        levels = [IBLevel("all", "all", 0, restricted=False), IBLevel("1-rail", "1", 0, restricted=True)]
         if has_contender:
             mid = max(10, round(0.50 * first_rate))
             levels.append(IBLevel(f"1-rail-contend-{mid}Gbps", "1", mid, restricted=True))
         return levels
 
-    # Single active IB NIC per node: step down available bandwidth via user-space CPU RDMA contention.
+    if rails == 2:
+        levels = [IBLevel("all", "all", 0, restricted=False), IBLevel("1-rail", "1", 0, restricted=True)]
+        if has_contender:
+            r1 = max(10, round(0.35 * first_rate))
+            r2 = max(r1 + 10, round(0.65 * first_rate))
+            levels.append(IBLevel(f"1-rail-contend-{r1}Gbps", "1", r1, restricted=True))
+            levels.append(IBLevel(f"1-rail-contend-{r2}Gbps", "1", r2, restricted=True))
+        return levels
+
+    # Single active IB NIC per node: step down available bandwidth via 3 user-space CPU RDMA contention tiers (4 points total).
     if not has_contender:
         return []
-    r1 = max(10, round(0.35 * first_rate))
-    r2 = max(r1 + 10, round(0.65 * first_rate))
+    r1 = max(10, round(0.25 * first_rate))
+    r2 = max(r1 + 10, round(0.50 * first_rate))
+    r3 = max(r2 + 10, round(0.75 * first_rate))
     return [
         IBLevel("unthrottled", "1", 0, restricted=False),
         IBLevel(f"contend-{r1}Gbps", "1", r1, restricted=True),
         IBLevel(f"contend-{r2}Gbps", "1", r2, restricted=True),
+        IBLevel(f"contend-{r3}Gbps", "1", r3, restricted=True),
     ]
 
 

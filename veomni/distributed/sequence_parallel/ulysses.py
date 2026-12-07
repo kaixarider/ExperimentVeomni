@@ -148,25 +148,29 @@ def _all_to_all_single(
     # can inherit a non-contiguous stride that NCCL all_to_all_single rejects.
     x = x.contiguous()
     output = torch.empty_like(x)
-    comm = dist.all_to_all_single(output, x, group=group, async_op=async_op)
+    if not async_op:
+        observer = wait_observer if wait_observer is not None else _ulysses_wait_observer.get()
+        if observer is None:
+            dist.all_to_all_single(output, x, group=group, async_op=False)
+        else:
+            observer(lambda: dist.all_to_all_single(output, x, group=group, async_op=False))
+        if scatter_dim == 0:
+            output = torch.cat(output.split(x.size(0) // sp_world_size), dim=gather_dim)
+        return output
 
-    if async_op:
+    comm = dist.all_to_all_single(output, x, group=group, async_op=True)
 
-        def wait():
-            if wait_observer is None:
-                comm.wait()
-            else:
-                wait_observer(comm.wait)
-            if scatter_dim == 0:
-                return torch.cat(output.split(x.size(0) // sp_world_size), dim=gather_dim)
-            else:
-                return output
+    def wait():
+        if wait_observer is None:
+            comm.wait()
+        else:
+            wait_observer(comm.wait)
+        if scatter_dim == 0:
+            return torch.cat(output.split(x.size(0) // sp_world_size), dim=gather_dim)
+        else:
+            return output
 
-        return wait
-
-    if scatter_dim == 0:
-        output = torch.cat(output.split(x.size(0) // sp_world_size), dim=gather_dim)
-    return output
+    return wait
 
 
 class _AsyncA2A(torch.autograd.Function):

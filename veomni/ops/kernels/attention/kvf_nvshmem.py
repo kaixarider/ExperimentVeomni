@@ -16,10 +16,22 @@ _SLOTS = 4
 _exchange = None
 
 
-def kvf_block_bytes(batch, local_rows, heads, head_dim, blocks, element_size=2):
+_FA3_HEAD_DIMS = (64, 96, 128, 192, 256)
+
+
+def padded_wan_head_dim(head_dim: int, *, use_fa3: bool = False) -> int:
+    """Return the kernel-aligned head dimension for FA2 (multiple of 8) or FA3."""
+    if use_fa3:
+        for candidate in _FA3_HEAD_DIMS:
+            if candidate >= head_dim:
+                return candidate
+    return ceil(head_dim / 8) * 8
+
+
+def kvf_block_bytes(batch, local_rows, heads, head_dim, blocks, element_size=2, *, use_fa3=False):
     """Return bytes per rank of the largest row block after head padding."""
     rows = ceil(local_rows / min(blocks, local_rows))
-    return batch * rows * heads * (ceil(head_dim / 8) * 8) * element_size
+    return batch * rows * heads * padded_wan_head_dim(head_dim, use_fa3=use_fa3) * element_size
 
 
 def _nvshmem_runtime():

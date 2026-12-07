@@ -233,7 +233,15 @@ class WanSPAttnProcessor(WanAttnProcessor):
             skip_ulysses
             and attention_mask is None
             and isinstance(self.veomni_attn, VeomniOp)
-            and self.veomni_attn.impl in ("veomni_sdpa", "sdpa", "veomni_flash_attention_2", "flash_attention_2")
+            and self.veomni_attn.impl
+            in (
+                "veomni_sdpa",
+                "sdpa",
+                "veomni_flash_attention_2",
+                "flash_attention_2",
+                "veomni_flash_attention_3",
+                "flash_attention_3",
+            )
             and can_use_wan_flash_attention(query, key, value)
         ):
             return dense_flash_attention(query, key, value, lengths=dense.lengths if dense is not None else None)

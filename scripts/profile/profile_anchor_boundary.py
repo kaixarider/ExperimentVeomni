@@ -23,6 +23,7 @@ from scripts.profile.benchmark_memdual import (
 )
 from scripts.profile.run_memdual_matrix import REFERENCE_GPU
 from veomni.arguments import parse_args
+from veomni.ops.kernels.attention.kvf import active_wan_flash_kernel_name
 
 
 @dataclass
@@ -362,7 +363,7 @@ def run_boundary_profile(args: BoundaryProfileArguments) -> dict:
             "host": socket.gethostname(),
             "gpu_name": torch.cuda.get_device_name(trainer.base.device),
             "video_execution": "dense_rows",
-            "attention_kernel": "aten_flash_attention",
+            "attention_kernel": active_wan_flash_kernel_name(trainer.base.device),
             "dp_size": parallel.dp_size,
             "ulysses_size": parallel.ulysses_size,
             "world_size": dist.get_world_size(),

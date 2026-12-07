@@ -1,7 +1,10 @@
 """KV-first query/output pipelining for bidirectional Ulysses attention."""
 
-from functools import partial
+from functools import lru_cache, partial
+import importlib
+import inspect
 from itertools import accumulate
+import os
 from typing import NamedTuple
 
 import torch
@@ -11,7 +14,89 @@ import torch.nn.functional as F
 from ....distributed.sequence_parallel.ulysses import start_ulysses_exchange
 from ...platform import GpuKernelRequirement, NvidiaGpuPlatform
 from ...registry import register_op
-from .kvf_nvshmem import kvf_block_bytes, prepare_nvshmem_kvf
+from .kvf_nvshmem import kvf_block_bytes, padded_wan_head_dim, prepare_nvshmem_kvf
+
+
+def _bind_signature_runner(fn):
+    sig = inspect.signature(fn)
+    spec = []
+    for param in sig.parameters.values():
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        default = None if param.default is inspect.Parameter.empty else param.default
+        spec.append((param.name, default, param.kind is inspect.Parameter.KEYWORD_ONLY))
+
+    def call(overrides: dict):
+        pos_args = []
+        kw_args = {}
+        for name, default, kw_only in spec:
+            val = overrides[name] if name in overrides else default
+            if kw_only:
+                kw_args[name] = val
+            else:
+                pos_args.append(val)
+        return fn(*pos_args, **kw_args)
+
+    return call
+
+
+@lru_cache(maxsize=1)
+def _load_fa3_ops():
+    """Locate FlashAttention-3 low-level forward/backward operators when installed."""
+    candidates = ("flash_attn_interface", "hopper.flash_attn_interface")
+    mod = None
+    for module_name in candidates:
+        try:
+            mod = importlib.import_module(module_name)
+            break
+        except ImportError:
+            continue
+    if mod is None:
+        try:
+            from kernels import get_kernel
+
+            mod = get_kernel("kernels-community/flash-attn3", version=1)
+        except Exception:
+            mod = None
+    if mod is None:
+        return None
+    fwd_fn = getattr(mod, "_flash_attn_forward", None)
+    bwd_fn = getattr(mod, "_flash_attn_backward", None)
+    if not (callable(fwd_fn) and callable(bwd_fn)):
+        return None
+    return _bind_signature_runner(fwd_fn), _bind_signature_runner(bwd_fn)
+
+
+def should_use_wan_fa3(device: torch.device | int | str) -> bool:
+    """Select FlashAttention-3 on Hopper (SM90+) and FlashAttention-2 on Ampere/Ada (SM80-89)."""
+    mode = os.environ.get("VEOMNI_WAN_FLASH_BACKEND", "auto").strip().lower()
+    if mode not in ("auto", "fa2", "fa3"):
+        raise ValueError(
+            f"Unsupported VEOMNI_WAN_FLASH_BACKEND={mode!r}; expected 'auto', 'fa3', or 'fa2'."
+        )
+    if mode == "fa2":
+        return False
+    major, _ = torch.cuda.get_device_capability(device)
+    if major < 9:
+        if mode == "fa3":
+            raise RuntimeError(
+                f"VEOMNI_WAN_FLASH_BACKEND=fa3 requires an NVIDIA Hopper (SM90+) GPU, got SM{major}0."
+            )
+        return False
+    if _load_fa3_ops() is None:
+        raise RuntimeError(
+            "Hopper GPU (SM90+) detected, but FlashAttention-3 (`flash_attn_interface`) is not installed. "
+            "Install FlashAttention-3 on all nodes for H800/H100 runs, or set VEOMNI_WAN_FLASH_BACKEND=fa2."
+        )
+    return True
+
+
+def active_wan_flash_kernel_name(device: torch.device | int | str | None = None) -> str:
+    """Return the active FlashAttention kernel identifier on ``device``."""
+    if not torch.cuda.is_available():
+        return "unavailable"
+    target = torch.device("cuda", torch.cuda.current_device()) if device is None else device
+    return "flash_attention_3" if should_use_wan_fa3(target) else "aten_flash_attention_2"
 
 
 def _process_blocks(blocks, exchange, compute, reverse):
@@ -41,8 +126,8 @@ class _FlashResult(NamedTuple):
     cu_k: torch.Tensor | None
     max_q: int
     max_k: int
-    seed: torch.Tensor
-    offset: torch.Tensor
+    seed: torch.Tensor | None
+    offset: torch.Tensor | None
 
 
 class _KeyLayout(NamedTuple):
@@ -64,7 +149,50 @@ def _select_keys(key, value, lengths):
     return key, value, _KeyLayout(cu, max(lengths), indices)
 
 
-def _flash(query, key, value, scale, layout):
+def _flash(query, key, value, scale, layout, *, use_fa3=False):
+    if use_fa3:
+        fa3_fwd, _ = _load_fa3_ops()
+        if layout is None:
+            out, lse, *_ = fa3_fwd(
+                {
+                    "q": query.transpose(1, 2),
+                    "k": key.transpose(1, 2),
+                    "v": value.transpose(1, 2),
+                    "cu_seqlens_q": None,
+                    "cu_seqlens_k": None,
+                    "max_seqlen_q": None,
+                    "max_seqlen_k": None,
+                    "softmax_scale": scale,
+                    "causal": False,
+                }
+            )
+            return _FlashResult(out.transpose(1, 2), lse, None, None, query.size(2), key.size(2), None, None)
+        batch, heads, width, _ = query.shape
+        cu_k, max_k, _ = layout
+        cu_q = torch.arange(batch + 1, dtype=torch.int32, device=query.device) * width
+        out, lse, *_ = fa3_fwd(
+            {
+                "q": query.transpose(1, 2).flatten(0, 1),
+                "k": key,
+                "v": value,
+                "cu_seqlens_q": cu_q,
+                "cu_seqlens_k": cu_k,
+                "max_seqlen_q": width,
+                "max_seqlen_k": max_k,
+                "softmax_scale": scale,
+                "causal": False,
+            }
+        )
+        return _FlashResult(
+            out.unflatten(0, (batch, width)).transpose(1, 2),
+            lse.reshape(heads, batch, width).transpose(0, 1),
+            cu_q,
+            cu_k,
+            width,
+            max_k,
+            None,
+            None,
+        )
     if layout is None:
         return _FlashResult(*torch.ops.aten._scaled_dot_product_flash_attention(query, key, value, scale=scale)[:-1])
     batch, heads, width, _ = query.shape
@@ -85,6 +213,105 @@ def _flash(query, key, value, scale, layout):
     )
 
 
+def _flash_backward(
+    grad,
+    q,
+    key,
+    value,
+    out,
+    lse,
+    cu_q,
+    cu_k,
+    max_q,
+    max_k,
+    seed,
+    offset,
+    *,
+    scale,
+    varlen: bool,
+    use_fa3: bool,
+):
+    if use_fa3:
+        _, fa3_bwd = _load_fa3_ops()
+        if not varlen:
+            q_bshd = q.transpose(1, 2)
+            k_bshd = key.transpose(1, 2)
+            v_bshd = value.transpose(1, 2)
+            dq_bshd = torch.empty(q_bshd.shape, dtype=q.dtype, device=q.device)
+            dk_bshd = torch.empty(k_bshd.shape, dtype=key.dtype, device=key.device)
+            dv_bshd = torch.empty(v_bshd.shape, dtype=value.dtype, device=value.device)
+            fa3_bwd(
+                {
+                    "dout": grad.transpose(1, 2),
+                    "q": q_bshd,
+                    "k": k_bshd,
+                    "v": v_bshd,
+                    "out": out.transpose(1, 2),
+                    "softmax_lse": lse.contiguous(),
+                    "cu_seqlens_q": None,
+                    "cu_seqlens_k": None,
+                    "max_seqlen_q": None,
+                    "max_seqlen_k": None,
+                    "dq": dq_bshd,
+                    "dk": dk_bshd,
+                    "dv": dv_bshd,
+                    "softmax_scale": scale,
+                    "causal": False,
+                }
+            )
+            return dq_bshd.transpose(1, 2), dk_bshd.transpose(1, 2), dv_bshd.transpose(1, 2)
+        batch, heads, width, _ = q.shape
+        grad_flat, q_flat, out_flat = (x.transpose(1, 2).flatten(0, 1) for x in (grad, q, out))
+        dq_flat = torch.empty_like(q_flat)
+        delta_k = torch.empty_like(key)
+        delta_v = torch.empty_like(value)
+        fa3_bwd(
+            {
+                "dout": grad_flat,
+                "q": q_flat,
+                "k": key,
+                "v": value,
+                "out": out_flat,
+                "softmax_lse": lse.transpose(0, 1).reshape(heads, -1).contiguous(),
+                "cu_seqlens_q": cu_q,
+                "cu_seqlens_k": cu_k,
+                "max_seqlen_q": max_q,
+                "max_seqlen_k": max_k,
+                "dq": dq_flat,
+                "dk": delta_k,
+                "dv": delta_v,
+                "softmax_scale": scale,
+                "causal": False,
+            }
+        )
+        return dq_flat.unflatten(0, (batch, width)).transpose(1, 2), delta_k, delta_v
+
+    if not varlen:
+        return torch.ops.aten._scaled_dot_product_flash_attention_backward(
+            grad, q, key, value, out, lse, cu_q, cu_k, max_q, max_k, 0.0, False, seed, offset, scale=scale
+        )
+    batch, heads, width, _ = q.shape
+    grad_flat, q_flat, out_flat = (x.transpose(1, 2).flatten(0, 1) for x in (grad, q, out))
+    dq_flat, delta_k, delta_v = torch.ops.aten._flash_attention_backward(
+        grad_flat,
+        q_flat,
+        key,
+        value,
+        out_flat,
+        lse.transpose(0, 1).reshape(heads, -1).contiguous(),
+        cu_q,
+        cu_k,
+        max_q,
+        max_k,
+        0.0,
+        False,
+        seed,
+        offset,
+        scale=scale,
+    )
+    return dq_flat.unflatten(0, (batch, width)).transpose(1, 2), delta_k, delta_v
+
+
 def _subtract_shard(tensor, start, end):
     return torch.cat((tensor[:, :, :start], tensor[:, :, end:]), dim=2)
 
@@ -101,11 +328,12 @@ class _KVF(torch.autograd.Function):
     """Run a row pipeline and save FlashAttention statistics for backward."""
 
     @staticmethod
-    def forward(ctx, query, key, value, key_wait, value_wait, length, blocks, group, scale, rows, lengths):
+    def forward(ctx, query, key, value, key_wait, value_wait, length, blocks, group, scale, rows, lengths, use_fa3):
         """Exchange query blocks, run attention, and return sequence shards."""
         ctx.group = group
         ctx.rows = rows
         ctx.scale = scale
+        ctx.use_fa3 = use_fa3
         ctx.local_length = query.size(1)
         ctx.blocks = min(blocks, ctx.local_length)
         padded_length = ctx.local_length * dist.get_world_size(group)
@@ -140,7 +368,7 @@ class _KVF(torch.autograd.Function):
                     local_k = key[:, : kv_end - kv_start, heads].transpose(1, 2)
                     local_v = value[:, : kv_end - kv_start, heads].transpose(1, 2)
                     local_k, local_v, local_layout = _select_keys(local_k, local_v, local_lengths)
-                    partial = _flash(local_q, local_k, local_v, scale, local_layout)
+                    partial = _flash(local_q, local_k, local_v, scale, local_layout, use_fa3=use_fa3)
                 full_key = key_wait()[:, :length].transpose(1, 2)
                 full_value = value_wait()[:, :length].transpose(1, 2)
                 if partial is not None:
@@ -153,12 +381,12 @@ class _KVF(torch.autograd.Function):
 
             q = wait().transpose(1, 2)
             if partial is None:
-                state = _flash(q, full_key, full_value, scale, layout)
+                state = _flash(q, full_key, full_value, scale, layout, use_fa3=use_fa3)
             else:
                 rows = query_blocks[0].size(1)
                 start, end = rank * rows, (rank + 1) * rows
-                remote_q = _flash(_subtract_shard(q, start, end), full_key, full_value, scale, layout)
-                remote_kv = _flash(q[:, :, start:end], remote_k, remote_v, scale, remote_layout)
+                remote_q = _flash(_subtract_shard(q, start, end), full_key, full_value, scale, layout, use_fa3=use_fa3)
+                remote_kv = _flash(q[:, :, start:end], remote_k, remote_v, scale, remote_layout, use_fa3=use_fa3)
                 local_output, local_lse = _merge_attention(partial, remote_kv)
                 out = torch.cat((remote_q.output[:, :, :start], local_output, remote_q.output[:, :, start:]), dim=2)
                 lse = torch.cat((remote_q.lse[..., :start], local_lse, remote_q.lse[..., start:]), dim=-1)
@@ -200,31 +428,23 @@ class _KVF(torch.autograd.Function):
             q, out, lse, cu_q, cu_k, seed, offset = states[7 * index : 7 * (index + 1)]
             max_q, max_k = ctx.flash_sizes[index]
             grad = wait().transpose(1, 2)
-            if indices is None:
-                dq, delta_k, delta_v = torch.ops.aten._scaled_dot_product_flash_attention_backward(
-                    grad, q, key, value, out, lse, cu_q, cu_k, max_q, max_k, 0.0, False, seed, offset, scale=ctx.scale
-                )
-            else:
-                batch, heads, width, _ = q.shape
-                grad, q, out = (x.transpose(1, 2).flatten(0, 1) for x in (grad, q, out))
-                dq, delta_k, delta_v = torch.ops.aten._flash_attention_backward(
-                    grad,
-                    q,
-                    key,
-                    value,
-                    out,
-                    lse.transpose(0, 1).reshape(heads, -1).contiguous(),
-                    cu_q,
-                    cu_k,
-                    max_q,
-                    max_k,
-                    0.0,
-                    False,
-                    seed,
-                    offset,
-                    scale=ctx.scale,
-                )
-                dq = dq.unflatten(0, (batch, width)).transpose(1, 2)
+            dq, delta_k, delta_v = _flash_backward(
+                grad,
+                q,
+                key,
+                value,
+                out,
+                lse,
+                cu_q,
+                cu_k,
+                max_q,
+                max_k,
+                seed,
+                offset,
+                scale=ctx.scale,
+                varlen=indices is not None,
+                use_fa3=ctx.use_fa3,
+            )
             dk.add_(delta_k)
             dv.add_(delta_v)
             return dq.transpose(1, 2)
@@ -250,18 +470,19 @@ class _KVF(torch.autograd.Function):
 
         dk_wait = reverse_gradient(dk)
         dv_wait = reverse_gradient(dv)
-        return dq, dk_wait(), dv_wait(), None, None, None, None, None, None, None, None
+        return dq, dk_wait(), dv_wait(), None, None, None, None, None, None, None, None, None
 
 
 class _DenseFlash(torch.autograd.Function):
-    """Run ATen FlashAttention on dense or key-compacted [B, S, H, D] tensors."""
+    """Run FlashAttention-3 (Hopper) or ATen FlashAttention-2 (Ampere) on [B, S, H, D] tensors."""
 
     @staticmethod
-    def forward(ctx, query, key, value, scale, lengths):
+    def forward(ctx, query, key, value, scale, lengths, use_fa3):
         q, k, v = (x.transpose(1, 2).contiguous() for x in (query, key, value))
         k_compact, v_compact, layout = _select_keys(k, v, lengths)
-        state = _flash(q, k_compact, v_compact, scale, layout)
+        state = _flash(q, k_compact, v_compact, scale, layout, use_fa3=use_fa3)
         ctx.scale = scale
+        ctx.use_fa3 = use_fa3
         ctx.flash_sizes = (state.max_q, state.max_k)
         ctx.save_for_backward(
             q,
@@ -282,50 +503,32 @@ class _DenseFlash(torch.autograd.Function):
         q, k_compact, v_compact, indices, out, lse, cu_q, cu_k, seed, offset = ctx.saved_tensors
         max_q, max_k = ctx.flash_sizes
         grad = grad_output.transpose(1, 2).contiguous()
-        if indices is None:
-            dq, dk, dv = torch.ops.aten._scaled_dot_product_flash_attention_backward(
-                grad,
-                q,
-                k_compact,
-                v_compact,
-                out,
-                lse,
-                cu_q,
-                cu_k,
-                max_q,
-                max_k,
-                0.0,
-                False,
-                seed,
-                offset,
-                scale=ctx.scale,
-            )
-            return dq.transpose(1, 2), dk.transpose(1, 2), dv.transpose(1, 2), None, None
-
-        batch, heads, width, _ = q.shape
-        dq, delta_k, delta_v = torch.ops.aten._flash_attention_backward(
-            grad.transpose(1, 2).flatten(0, 1),
-            q.transpose(1, 2).flatten(0, 1),
+        dq, delta_k, delta_v = _flash_backward(
+            grad,
+            q,
             k_compact,
             v_compact,
-            out.transpose(1, 2).flatten(0, 1),
-            lse.transpose(0, 1).reshape(heads, -1).contiguous(),
+            out,
+            lse,
             cu_q,
             cu_k,
             max_q,
             max_k,
-            0.0,
-            False,
             seed,
             offset,
             scale=ctx.scale,
+            varlen=indices is not None,
+            use_fa3=ctx.use_fa3,
         )
-        dq = dq.unflatten(0, (batch, width))
+        if indices is None:
+            return dq.transpose(1, 2), delta_k.transpose(1, 2), delta_v.transpose(1, 2), None, None, None
+
+        batch, _, width, _ = q.shape
         dk = k_compact.new_zeros((batch * width, *k_compact.shape[1:]))
         dv = v_compact.new_zeros((batch * width, *v_compact.shape[1:]))
         dk.index_copy_(0, indices, delta_k)
         dv.index_copy_(0, indices, delta_v)
-        return dq, dk.unflatten(0, (batch, width)), dv.unflatten(0, (batch, width)), None, None
+        return dq.transpose(1, 2), dk.unflatten(0, (batch, width)), dv.unflatten(0, (batch, width)), None, None, None
 
 
 def can_use_wan_flash_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
@@ -354,7 +557,7 @@ def dense_flash_attention(
     *,
     lengths: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Run exact ATen FlashAttention on [B, S_q, H, D] and [B, S_k, H, D] inputs."""
+    """Run exact FlashAttention-3 (SM90+) or ATen FlashAttention-2 (SM80+) on [B, S, H, D] inputs."""
     head_dim = query.size(-1)
     if not 0 < head_dim <= 256:
         raise ValueError("The FlashAttention backend supports head dimensions from 1 to 256.")
@@ -362,12 +565,13 @@ def dense_flash_attention(
         len(lengths) != query.size(0) or min(lengths) < 1 or max(lengths) != key.size(1) or query.size(1) != key.size(1)
     ):
         raise ValueError("Ragged dense FlashAttention needs one valid key length per row matching key width.")
+    use_fa3 = should_use_wan_fa3(query.device)
     scale = head_dim**-0.5
-    padding = (-head_dim) % 8
+    padding = padded_wan_head_dim(head_dim, use_fa3=use_fa3) - head_dim
     if not padding:
-        return _DenseFlash.apply(query, key, value, scale, lengths)
+        return _DenseFlash.apply(query, key, value, scale, lengths, use_fa3)
     padded = [F.pad(x, (0, padding)) for x in (query, key, value)]
-    return _DenseFlash.apply(*padded, scale, lengths)[..., :head_dim]
+    return _DenseFlash.apply(*padded, scale, lengths, use_fa3)[..., :head_dim]
 
 
 def kvf_attention(query, key, value, *, key_wait, value_wait, length, blocks, group, lengths=None, use_nvshmem=False):
@@ -386,14 +590,15 @@ def kvf_attention(query, key, value, *, key_wait, value_wait, length, blocks, gr
     head_dim = query.size(-1)
     if not 0 < head_dim <= 256:
         raise ValueError("The FlashAttention backend for Ulysses KVF supports head dimensions from 1 to 256.")
+    use_fa3 = should_use_wan_fa3(query.device)
     scale = head_dim**-0.5
     rows = partial(start_ulysses_exchange, group=group)
     if use_nvshmem:
-        block_bytes = kvf_block_bytes(*query.shape, blocks, query.element_size())
+        block_bytes = kvf_block_bytes(*query.shape, blocks, query.element_size(), use_fa3=use_fa3)
         rows = prepare_nvshmem_kvf(group, query.device, block_bytes).start
-    padding = (-head_dim) % 8
+    padding = padded_wan_head_dim(head_dim, use_fa3=use_fa3) - head_dim
     if not padding:
-        return _KVF.apply(query, key, value, key_wait, value_wait, length, blocks, group, scale, rows, lengths)
+        return _KVF.apply(query, key, value, key_wait, value_wait, length, blocks, group, scale, rows, lengths, use_fa3)
 
     def pad(tensor):
         return F.pad(tensor, (0, padding))
@@ -412,6 +617,7 @@ def kvf_attention(query, key, value, *, key_wait, value_wait, length, blocks, gr
         scale,
         rows,
         lengths,
+        use_fa3,
     )
     return output[..., :head_dim]
 

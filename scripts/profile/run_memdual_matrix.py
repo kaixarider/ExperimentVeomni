@@ -25,7 +25,7 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 FIXED_MODES = ("baseline", "kvf")
 ANCHOR_MODES = ("anchor", "combined", "spfhp", "bfd", "bucketing")
-FIXED_TARGET_MS = (50_000, 100_000, 150_000, 200_000)
+FIXED_TARGET_REGIMES = ("low_mem_wall", "mid_25pct", "mid_55pct", "high_max_seq")
 REFERENCE_GPU = "NVIDIA H800 80GB"
 H800_SXM_DENSE_BF16_FLOPS_PER_SECOND = 989.5e12
 KVF_SECONDS = (14, 21, 28, 35)
@@ -690,7 +690,7 @@ def _parse_byte_size(text: str) -> int:
 def _kvf_symmetric_bytes_needed(model: WanModel, max_tokens: int, ulysses_size: int, blocks: int) -> int:
     local_rows = max(1, math.ceil(max_tokens / ulysses_size))
     rows = math.ceil(local_rows / min(blocks, local_rows))
-    padded_head_dim = math.ceil(model.attention_head_dim / 8) * 8
+    padded_head_dim = next((d for d in (64, 96, 128, 192, 256) if d >= model.attention_head_dim), 256)
     return 8 * rows * model.num_attention_heads * padded_head_dim * 2 + 64 * ulysses_size
 
 
@@ -706,7 +706,7 @@ def _feasible_kvf_blocks(args, model: WanModel, max_tokens: int, ulysses_size: i
     if valid:
         return valid
     local_rows = max(1, math.ceil(max_tokens / ulysses_size))
-    padded_head_dim = math.ceil(model.attention_head_dim / 8) * 8
+    padded_head_dim = next((d for d in (64, 96, 128, 192, 256) if d >= model.attention_head_dim), 256)
     bytes_per_row = 8 * model.num_attention_heads * padded_head_dim * 2
     max_rows = max(1, (safe_limit - 64 * ulysses_size) // max(1, bytes_per_row))
     min_blocks = min(local_rows, math.ceil(local_rows / max_rows))
@@ -843,16 +843,22 @@ def select_kvf_query_blocks(args, models, ulysses_size, calibrations):
             ref_dir = ref_index[model.kind, sec]
             std_metrics = json.loads((ref_dir / f"baseline-sync.node{args.node_rank}.json").read_text())
             async_metrics = json.loads((ref_dir / f"baseline.node{args.node_rank}.json").read_text())
+            std_ms = std_metrics["e2e_ms_per_step"]
+            async_ms = async_metrics["e2e_ms_per_step"]
+            std_comm = (std_metrics.get("ulysses_comm_ms_per_step") or {}).get("max_across_ranks")
             block_entries = {}
             for blocks in feasible:
                 blk_dir = case_index[model.kind, sec][blocks]
                 metrics = json.loads((blk_dir / f"kvf.node{args.node_rank}.json").read_text())
                 waits = metrics.get("kvf_exposed_wait_ms_per_step") or {}
+                kvf_ms = metrics["e2e_ms_per_step"]
+                hiding = ((std_ms - kvf_ms) / std_comm) if std_comm and std_comm > 0 else None
                 block_entries[blocks] = {
-                    "e2e_ms_per_step": metrics["e2e_ms_per_step"],
+                    "e2e_ms_per_step": kvf_ms,
                     "samples_per_second": metrics["samples_per_second"],
                     "exposed_wait_mean_ms_per_step": waits.get("mean_across_ranks"),
                     "exposed_wait_max_ms_per_step": waits.get("max_across_ranks"),
+                    "comm_hiding_ratio": hiding,
                 }
             winner = min(feasible, key=lambda b: block_entries[b]["e2e_ms_per_step"])
             best_ms = block_entries[winner]["e2e_ms_per_step"]
@@ -861,8 +867,11 @@ def select_kvf_query_blocks(args, models, ulysses_size, calibrations):
                 norm_scores[blocks].append(block_entries[blocks]["e2e_ms_per_step"] / best_ms)
             duration_records[str(sec)] = {
                 "winner_kvf_query_blocks": winner,
-                "standard_ms_per_step": std_metrics["e2e_ms_per_step"],
-                "async_ms_per_step": async_metrics["e2e_ms_per_step"],
+                "standard_ms_per_step": std_ms,
+                "standard_ulysses_comm_ms_per_step": std_comm,
+                "async_ms_per_step": async_ms,
+                "async_comm_hiding_ratio": ((std_ms - async_ms) / std_comm) if std_comm and std_comm > 0 else None,
+                "winner_kvf_comm_hiding_ratio": block_entries[winner]["comm_hiding_ratio"],
                 "blocks": {str(b): row for b, row in block_entries.items()},
             }
         model_winner = min(feasible, key=lambda b: sum(norm_scores[b]) / len(norm_scores[b]))
@@ -893,6 +902,74 @@ def select_kvf_query_blocks(args, models, ulysses_size, calibrations):
     return per_duration, per_model
 
 
+def compute_physical_fixed_targets(
+    args,
+    model: WanModel,
+    workload: str,
+    ulysses_size: int,
+    *,
+    metadata=None,
+    trace_ratio=None,
+    calibration=None,
+) -> list[tuple[str, float, int]]:
+    """Derive 4 physical Fixed-Target budgets covering Low (short memory-wall), Mid, and High (long singleton) regimes."""
+    frames = None
+    if metadata is not None:
+        raw_frames, _ = metadata
+        frames = [latent_frames(model, count) for count in raw_frames]
+    synthetic, longest = synthetic_workload(
+        args, model, seconds=None, trace_ratio=trace_ratio, metadata_frames=frames
+    )
+    pt, ph, pw = model.patch_size
+    spatial_tokens = (synthetic["latent_height"] // ph) * (synthetic["latent_width"] // pw)
+    reference_length = longest
+    if Path(workload).parts[0] == "synthetic_short_skew":
+        max_frames = latent_frames(model, args.trace_max_seconds * VIDEO_FPS)
+        reference_length = (max_frames // pt) * spatial_tokens
+    budget = (
+        args.max_pack_tokens
+        if args.max_pack_tokens is not None
+        else math.ceil(reference_length / ulysses_size) * ulysses_size
+    )
+    a, b, c = calibration[1] if calibration is not None else [1.0, 0.0, 0.0]
+
+    def runtime_of(tokens: int) -> float:
+        return (a * tokens + b) * tokens + c
+
+    # Low regime: runtime ceiling of a pure-short pack (~3.5 s clip) hitting the memory wall S_max.
+    short_frames = max(2 if model.kind == "ti2v" else 1, latent_frames(model, round(3.5 * VIDEO_FPS)))
+    short_tokens = min((short_frames // pt) * spatial_tokens, max(1, budget // 2))
+    short_padded = math.ceil(short_tokens / ulysses_size) * ulysses_size
+    max_short_batch = max(1, budget // max(1, short_padded))
+    tau_low = max_short_batch * runtime_of(short_tokens)
+    tau_max = runtime_of(reference_length)
+
+    sample_counts = [
+        ((int(fc.split(":")[0]) // pt) * spatial_tokens, int(fc.split(":")[1]))
+        for fc in synthetic["frame_counts"]
+    ]
+    total_samples = sum(cnt for _, cnt in sample_counts)
+    mean_sample_runtime = sum(runtime_of(tok) * cnt for tok, cnt in sample_counts) / max(1, total_samples)
+
+    tau_mid_low = max(tau_low * 1.25, mean_sample_runtime, 0.25 * tau_max)
+    if tau_max > tau_low * 1.5:
+        tau_mid_low = min(tau_mid_low, 0.45 * tau_max)
+    tau_mid_high = max(tau_mid_low * 1.25, 0.55 * tau_max)
+    if tau_max > tau_mid_low * 1.3:
+        tau_mid_high = min(tau_mid_high, 0.80 * tau_max)
+    tau_high = max(tau_mid_high * 1.15, tau_max)
+
+    flops_per_l2 = 12 * model.num_layers * model.hidden_size
+    l2_per_ms = H800_SXM_DENSE_BF16_FLOPS_PER_SECOND * ulysses_size / (1000 * flops_per_l2)
+    regimes = (
+        ("low_mem_wall", tau_low),
+        ("mid_25pct", tau_mid_low),
+        ("mid_55pct", tau_mid_high),
+        ("high_max_seq", tau_high),
+    )
+    return [(label, float(val), max(1, round(val / l2_per_ms))) for label, val in regimes]
+
+
 def packing_configs(
     args,
     model,
@@ -905,11 +982,15 @@ def packing_configs(
     kvf_query_blocks=None,
 ):
     if args.fixed_target_runtime is None:
-        # QK^T and PV cost 4 * layers * hidden_size * L² in forward.
-        # Estimate forward and backward as 3x forward at the CP group's dense peak.
-        flops_per_l2 = 12 * model.num_layers * model.hidden_size
-        l2_per_ms = H800_SXM_DENSE_BF16_FLOPS_PER_SECOND * ulysses_size / (1000 * flops_per_l2)
-        targets = [(f"{ms}ms", ms * l2_per_ms, ms) for ms in FIXED_TARGET_MS]
+        targets = compute_physical_fixed_targets(
+            args,
+            model,
+            workload,
+            ulysses_size,
+            metadata=metadata,
+            trace_ratio=trace_ratio,
+            calibration=calibration,
+        )
     else:
         targets = [("custom", args.fixed_target_runtime, None)]
     for label, target, target_ms in targets:
