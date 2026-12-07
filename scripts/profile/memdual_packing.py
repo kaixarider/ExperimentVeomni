@@ -196,10 +196,28 @@ def oracle_runtime_lower_bound(lengths, dp_size, sp_size, budget, runtime_coeffi
     return max(lb_volume, lb_singletons_only, lb_dp2_matching)
 
 
+def dense_pack_cost(sizes, runtime_coefficients):
+    """Calibrated time proxy for padded query rows and compacted keys."""
+    a, b, c = runtime_coefficients
+    longest = max(sizes)
+    return c + a * longest * sum(sizes) + b * len(sizes) * longest
+
+
+def pair_microbatches(rounds, lengths, dp_size, runtime_coefficients, pairing, seed):
+    """Reassign complete microbatches after tail alignment, preserving pack membership."""
+    packs = [pack for group in rounds for pack in group]
+    if pairing == "cost":
+        packs.sort(key=lambda pack: dense_pack_cost([lengths[i] for i in pack], runtime_coefficients), reverse=True)
+    elif pairing == "random":
+        random.Random(seed).shuffle(packs)
+    else:
+        raise ValueError(f"Unknown DP pairing {pairing!r}.")
+    return [packs[i : i + dp_size] for i in range(0, len(packs), dp_size)]
+
+
 def packing_plan_stats(rounds, lengths, sp_size, budget, runtime_coefficients=(1.0, 0.0, 0.0)):
     tokens = padded_tokens = max_padded_tokens = videos = packs = 0
     imbalances = []
-    a, b, c = runtime_coefficients
     planned_runtime_cost = 0.0
     scheduled_lengths = []
     for group in rounds:
@@ -214,7 +232,7 @@ def packing_plan_stats(rounds, lengths, sp_size, budget, runtime_coefficients=(1
             padded_tokens += padded
             max_padded_tokens = max(max_padded_tokens, padded)
             work.append(sum(length * length for length in sizes))
-            calibrated_work.append(c + a * max_size * sum(sizes) + b * len(sizes) * max_size)
+            calibrated_work.append(dense_pack_cost(sizes, runtime_coefficients))
             videos += len(pack)
             packs += 1
         imbalances.append(max(work) * len(work) / sum(work))

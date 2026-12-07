@@ -328,6 +328,8 @@ def save_curves(root, rows):
     for row in rows:
         case, _, budget = row["workload"].partition("/fixed_target/")
         label = f"Fixed Target ({budget})" if budget else row["mode"]
+        if budget and row.get("dp_pairing"):
+            label += f" ({row['dp_pairing']})"
         workloads[row["link"], case][label].append(row)
     for (link, case), series in workloads.items():
         if len({p["level"] for points in series.values() for p in points}) < 2:
@@ -556,6 +558,7 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                                         dp=dp,
                                         workload=str(workload),
                                         mode=mode,
+                                        dp_pairing=result.get("dp_pairing"),
                                         video_execution=result["video_execution"],
                                         makespan_seconds=result.get("makespan_seconds"),
                                         workload_digest=result.get("workload_digest"),

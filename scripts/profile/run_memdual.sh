@@ -15,7 +15,7 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
                        Put all ranks on both nodes in one Ulysses group with DP 1.
   --master-port N      First rendezvous port. Default: 29500 (or MASTER_PORT).
   --modes LIST         Comma-separated modes. Default: baseline,kvf,anchor,combined,spfhp,bfd,bucketing.
-                       Also accepts baseline-sync and anchor-sync.
+                       Use -random or -cost on packing modes for DP pairing; -sync selects sync attention.
   --nvshmem-symmetric-size SIZE
                        Heap per GPU. Default: NVSHMEM_SYMMETRIC_SIZE or 8G.
   --ib-rails N|all     Use all or the first N active InfiniBand ports on each node for NCCL and NVSHMEM.
@@ -117,6 +117,11 @@ IFS=, read -r -a cases <<< "$modes"
 for mode in "${cases[@]}"; do
     case "$mode" in
         baseline|kvf|anchor|combined|spfhp|bfd|bucketing|baseline-sync|anchor-sync) ;;
+        *-cost|*-random)
+            case "${mode%-*}" in
+                baseline|anchor|combined|spfhp|bfd|bucketing) ;;
+                *) fail "Unknown packing mode: $mode" ;;
+            esac ;;
         *) fail "Unknown benchmark mode: $mode" ;;
     esac
 done
@@ -194,7 +199,11 @@ if ((profile_boundary)); then
 fi
 for index in "${!cases[@]}"; do
     label=${cases[index]}
-    mode=${label%-sync}
+    mode=${label%-*}
+    pairing=()
+    if [[ $label == *-cost || $label == *-random ]]; then
+        pairing=(--benchmark.dp_pairing "${label##*-}")
+    fi
     reference=async_ulysses
     if [[ $label == *-sync ]]; then
         reference=ulysses
@@ -211,7 +220,7 @@ for index in "${!cases[@]}"; do
             fi
             exec "$@"
         ' _ "$python_bin" scripts/profile/benchmark_memdual.py "$config" \
-        --benchmark.mode "$mode" --benchmark.reference_attention "$reference" \
+        --benchmark.mode "$mode" "${pairing[@]}" --benchmark.reference_attention "$reference" \
         --benchmark.output "$out_dir/$label.json" --train.checkpoint.output_dir "$out_dir/runargs/$label" \
         "${topology[@]}" "${overrides[@]}" 2>&1 | tee -- "$out_dir/$label.node$node_rank.log"
 done

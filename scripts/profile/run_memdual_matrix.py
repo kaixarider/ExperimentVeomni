@@ -24,7 +24,10 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXED_MODES = ("baseline", "kvf")
-ANCHOR_MODES = ("anchor", "combined", "spfhp", "bfd", "bucketing")
+PACKING_MODES = ("anchor", "combined", "spfhp", "bfd", "bucketing")
+# The unqualified capacity/bucket modes already use random whole-pack placement.
+MIXED_MODES = (*PACKING_MODES, "anchor-random", "combined-random", *(f"{mode}-cost" for mode in PACKING_MODES))
+FIXED_TARGET_MODES = ("baseline", "baseline-cost")
 FIXED_TARGET_REGIMES = ("low_mem_wall", "mid_25pct", "mid_55pct", "high_max_seq")
 REFERENCE_GPU = "NVIDIA H800 80GB"
 H800_SXM_DENSE_BF16_FLOPS_PER_SECOND = 989.5e12
@@ -279,7 +282,8 @@ def parse_args():
         for kind, cp_size in EXTRA_KVF_CP.items()
         if args.nodes == 2 and not args.skip_extra_kvf_cp and cp_size // 2 <= args.gpus_per_node
     }
-    packing_runs = 1 + len(ANCHOR_MODES) + len(FIXED_MODES) + len(ratios) * (2 + len(ANCHOR_MODES))
+    per_mix = len(MIXED_MODES) + len(FIXED_TARGET_MODES)
+    packing_runs = len(FIXED_MODES) + per_mix + len(ratios) * (1 + per_mix)
     fixed_runs = (1 + len(FIXED_MODES)) * len(args.kvf_seconds)
     ablation_runs = 2 * len(args.kvf_seconds) * (2 + len(args.kvf_block_candidates))
     runs = max(ablation_runs, 2 + 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs)
@@ -1007,7 +1011,7 @@ def packing_configs(
             calibration=calibration,
             kvf_query_blocks=kvf_query_blocks,
         )
-        yield config, ("baseline",), ulysses_size, 2
+        yield config, FIXED_TARGET_MODES, ulysses_size, 2
     config = write_config(
         args,
         model,
@@ -1019,7 +1023,7 @@ def packing_configs(
         kvf_query_blocks=kvf_query_blocks,
     )
     # Metadata also has a KVF-only comparison with fixed-size microbatches.
-    modes = (*FIXED_MODES, *ANCHOR_MODES) if metadata is not None else ("baseline", *ANCHOR_MODES)
+    modes = (*FIXED_MODES, *MIXED_MODES) if metadata is not None else ("baseline", *MIXED_MODES)
     yield config, modes, ulysses_size, 2
 
 
@@ -1189,7 +1193,8 @@ def select_fixed_targets(args, configs):
             winner = cases[0][0]
             previews[winner] = workload / "fixed_target" / "selected-at-runtime" / winner.name
         else:
-            launch_configs(args, cases, tuning, ("--", "--benchmark.tune_fixed_target", "true"))
+            tuning_cases = [(path, ("baseline",), cp, dp) for path, _, cp, dp in cases]
+            launch_configs(args, tuning_cases, tuning, ("--", "--benchmark.tune_fixed_target", "true"))
             for path, _, _, _ in cases:
                 result_path = tuning / path.parent.relative_to(args.out_dir) / f"baseline.node{args.node_rank}.json"
                 metrics = json.loads(result_path.read_text())
@@ -1237,6 +1242,7 @@ def plot_packing_results(args, configs):
     import matplotlib.pyplot as plt
 
     comparisons = defaultdict(lambda: defaultdict(dict))
+    pack_digests = {}
     for path, modes, _, _ in configs:
         fixed = path.parent.parent.name == "fixed_target"
         if not fixed and "anchor" not in modes:
@@ -1245,12 +1251,24 @@ def plot_packing_results(args, configs):
         trace = workload.parent.name in ("synthetic_trace", "synthetic_short_skew")
         directory = workload.parent if trace else workload
         for mode in modes:
-            label = {"baseline": "No packing", "bucketing": "Compute-Aware Bucketing"}.get(mode, mode)
+            base, _, suffix = mode.partition("-")
+            label = {"baseline": "No packing", "bucketing": "Compute-Aware Bucketing"}.get(base, base)
             if fixed:
                 label = "Fixed Target" if trace else f"Fixed Target ({path.parent.name})"
-            comparisons[directory][label][workload.name] = json.loads((path.parent / f"{mode}.json").read_text())
+            row = json.loads((path.parent / f"{mode}.json").read_text())
+            if "pack_digest" in row:
+                key = (path, base)
+                if pack_digests.setdefault(key, row["pack_digest"]) != row["pack_digest"]:
+                    raise ValueError(f"DP pairing changed packs for {path.parent}/{base}.")
+            if not suffix:
+                comparisons[directory, "native"][label][workload.name] = row
+            pairing = row.get("dp_pairing")
+            if pairing in ("cost", "random"):
+                comparisons[directory, pairing][label][workload.name] = row
 
-    for directory, series in comparisons.items():
+    for (directory, pairing), series in comparisons.items():
+        if "anchor" not in series:
+            continue
         anchors = series["anchor"]
         skew = directory.name == "synthetic_short_skew"
         trace = skew or directory.name == "synthetic_trace"
@@ -1284,8 +1302,9 @@ def plot_packing_results(args, configs):
                 ax.set_xlabel(unit)
         if trace:
             axes[-1].legend(fontsize="small")
-        fig.suptitle(str(directory.relative_to(args.out_dir)))
-        fig.savefig(directory / "packing_comparison.png", dpi=160)
+        fig.suptitle(f"{directory.relative_to(args.out_dir)} ({pairing} DP pairing)")
+        filename = "packing_comparison.png" if pairing == "native" else f"packing_comparison_{pairing}.png"
+        fig.savefig(directory / filename, dpi=160)
         plt.close(fig)
 
 

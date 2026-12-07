@@ -611,8 +611,28 @@ three video datasets. It runs the following workloads for each model.
 | KVF Q-block count ablation (`3, 4, 5, 6, 8, 12`) | `baseline-sync`, `baseline`, `kvf` | `kvf_block_ablation/` |
 | Fixed-length synthetic, per duration (selected Q-blocks) | `baseline-sync`, `baseline`, `kvf` | `synthetic_fixed/<seconds>s/` |
 | Fixed-length synthetic, larger cross-node CP | `baseline-sync`, `baseline`, `kvf` | `synthetic_fixed_cp<cp>/<seconds>s/` |
-| Trace-derived synthetic, per ratio | `spfhp`, `bfd`, `bucketing`, `anchor`, `combined`, selected fixed target | `synthetic_trace/L<l>_M<m>_S<s>/` |
-| Dataset metadata with generated latents | `baseline`, `kvf`, `spfhp`, `bfd`, `bucketing`, `anchor`, `combined`, selected fixed target | `metadata/` |
+| Trace-derived synthetic, per ratio | No packing and all mixed-length packing comparisons below | `synthetic_trace/L<l>_M<m>_S<s>/` |
+| Short-skew sweep, per ratio | No packing and all mixed-length packing comparisons below | `synthetic_short_skew/L<l>_M<m>_S<s>/` |
+| Dataset metadata with generated latents | No packing, KVF-only, and all mixed-length packing comparisons below | `metadata/` |
+
+For every mixed-length workload, the matrix measures Anchor, Combined (Anchor + KVF),
+Compute-Aware Bucketing, SPFHP, BFD and the selected Fixed Target with both random and
+cost-based DP pairing. Both placements use the same complete microbatches after DP tail
+alignment. Random pairing shuffles whole packs with the training seed. Cost pairing
+sorts whole packs by the profiled dense cost
+`c + a * longest * sum(lengths) + b * len(pack) * longest`, then assigns adjacent
+packs to the replicas of a synchronized step. Anchor and Combined also run their
+original joint planner. No packing and KVF-only provide single-video references.
+
+Use `--modes anchor,anchor-random,anchor-cost` in `run_memdual.sh` to run all three
+Anchor schedules. Through the Python entry point use `--benchmark.dp_pairing` with
+`native`, `random` or `cost`. Mixed-length metrics report the effective `dp_pairing`
+and a `pack_digest` of the member indices of each microbatch, independent of DP placement.
+For Bucketing, SPFHP, BFD and Fixed Target the unqualified mode already uses random
+pairing. Fixed Target selects τ once at native bandwidth with random placement and reuses
+the same τ for cost placement. Alongside `packing_comparison.png`, the matrix writes
+`packing_comparison_random.png` and `packing_comparison_cost.png`, each normalized to
+Anchor with the corresponding pairing.
 
 #### Bandwidth sensitivity appendix
 

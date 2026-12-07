@@ -17,7 +17,13 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset, Subset
 
-from scripts.profile.memdual_packing import align_packs, bucket_rounds, capacity_rounds, packing_plan_stats
+from scripts.profile.memdual_packing import (
+    align_packs,
+    bucket_rounds,
+    capacity_rounds,
+    packing_plan_stats,
+    pair_microbatches,
+)
 from scripts.profile.run_memdual_matrix import REFERENCE_GPU
 from veomni.arguments import parse_args
 from veomni.data.diffusion.anchor_batching import plan_anchor_rounds
@@ -53,6 +59,7 @@ class BenchmarkConfig:
 
     mode: Literal["baseline", "kvf", "anchor", "combined", "spfhp", "bfd", "bucketing"] = "combined"
     bucket_width: int = field(default=8, metadata={"help": "Temporal patch frames per dense video bucket."})
+    dp_pairing: Literal["native", "random", "cost"] = "native"
     tune_fixed_target: bool = False
     tune_kvf_blocks: bool = False
     measure_makespan: Optional[bool] = field(
@@ -149,6 +156,8 @@ def configure_benchmark(args):
     if bench.fixed_target_runtime_ms is not None and (fixed_target is None or bench.fixed_target_runtime_ms <= 0):
         raise ValueError("A millisecond runtime budget requires a positive fixed packing target.")
     packed = with_anchor or bench.mode in ("spfhp", "bfd", "bucketing") or fixed_target is not None
+    if bench.dp_pairing != "native" and not packed:
+        raise ValueError("Alternative DP pairings require a packing strategy.")
     if bench.measure_makespan is None:
         bench.measure_makespan = packed or args.data.anchor_batching is not None
     if bench.tune_fixed_target:
@@ -407,6 +416,12 @@ class MemDualBenchmarkTrainer(DiTTrainer):
             if align_packs(packs, dp_size):
                 raise RuntimeError("Could not complete the final DP round on the common workload.")
             rounds = [packs[i : i + dp_size] for i in range(0, len(packs), dp_size)]
+        # Capacity, bucket and fixed-target planners already shuffle their completed packs.
+        is_anchor = bench.mode in ("anchor", "combined")
+        if bench.dp_pairing == "cost" or (bench.dp_pairing == "random" and is_anchor):
+            rounds = pair_microbatches(
+                rounds, selected, dp_size, config.runtime_coefficients, bench.dp_pairing, args.train.seed
+            )
         for group in rounds:
             for pack in group:
                 tokens = len(pack) * max(widths[i] for i in pack)
@@ -634,8 +649,20 @@ def run_benchmark(trainer, bench):
 
     if rank == 0 and getattr(trainer, "anchor_sampler", None) is not None:
         # Whole-plan proxies computed outside the timed window. Sequences attend independently.
+        rounds = trainer.anchor_sampler.rounds
+        pack_members = sorted(tuple(pack) for group in rounds for pack in group)
+        result["pack_digest"] = hashlib.sha256(json.dumps(pack_members).encode()).hexdigest()
+        pairing = bench.dp_pairing
+        if pairing == "native":
+            if uses_anchor:
+                pairing = "anchor"
+            elif result["packing"] == "fixed_samples":
+                pairing = "input_order"
+            else:
+                pairing = "random"
+        result["dp_pairing"] = pairing
         result["packing_plan"] = packing_plan_stats(
-            trainer.anchor_sampler.rounds,
+            rounds,
             trainer.anchor_lengths,
             parallel.sp_size,
             trainer.base.args.data.anchor_batching.max_pack_tokens,

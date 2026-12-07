@@ -49,6 +49,7 @@ train:
     enable: false
 
 benchmark:
+  dp_pairing: native
   data_source: synthetic
   fixed_target_runtime: 65536
   warmup_steps: 1

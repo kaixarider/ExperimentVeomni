@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from scripts.profile.memdual_packing import bucket_rounds, capacity_rounds, packing_plan_stats
+from scripts.profile.memdual_packing import bucket_rounds, capacity_rounds, dense_pack_cost, packing_plan_stats
 from veomni.data.diffusion.anchor_batching import (
     AnchorBatchingConfig,
     AnchorStepSampler,
@@ -108,6 +108,24 @@ def test_makespan_covers_same_rows_across_packing_strategies():
             for pack in group:
                 assert len({shapes[i] for i in pack}) == 1
                 assert len(pack) * max((lengths[i] + 1) // 2 * 2 for i in pack) <= 14
+        if mode not in ("kvf", "baseline") or target is not None:
+            native_packs = sorted(tuple(pack) for group in rounds for pack in group)
+            for pairing in ("random", "cost"):
+                bench.dp_pairing = pairing
+                paired, paired_tail = trainer._plan_packed_rounds(lengths, 3, 2, config)
+                assert sorted(tuple(pack) for group in paired for pack in group) == native_packs
+                assert all(len(group) == 3 for group in paired)
+                assert paired_tail == tail
+                if pairing == "cost":
+                    costs = [
+                        dense_pack_cost([lengths[i] for i in pack], config.runtime_coefficients)
+                        for group in paired
+                        for pack in group
+                    ]
+                    assert costs == sorted(costs, reverse=True)
+                elif mode not in ("anchor", "combined"):
+                    assert paired == rounds
+            bench.dp_pairing = "native"
         batch = {}
         trainer._configure_video_batch(batch)
         assert batch == {"batch_videos": True}
