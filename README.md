@@ -38,8 +38,9 @@ The NVSHMEM heap defaults to `6G` per GPU. Use `--nvshmem-symmetric-size 8G` to 
 Synthetic KVF pairs each fixed duration with an async-Ulysses baseline. The
 default matrix also runs these pairs with one cross-node Ulysses group at CP 10
 for T2V (5 GPUs per node) and CP 12 for TI2V (6 GPUs per node).
-`anchor` and `combined` share four fixed-pack + Async Ulysses baselines
-with H800-estimated budgets of 50, 100, 150, and 200 seconds.
+Mixed workloads compare `anchor` and `combined` with SPFHP, BFD and a single
+Fixed Target. The matrix tunes the 50, 100, 150 and 200 second H800 budgets
+at native bandwidth on the same videos and reuses the fastest τ throughout the sweep.
 Each run saves a log per node and a metrics JSON under `result/<model>/<workload>/`.
 Defaults are 5 warmup and 20 measured steps per run.
 The matrix then checks for controllable NVLink or multi-port InfiniBand and

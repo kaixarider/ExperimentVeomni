@@ -16,9 +16,9 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset, Subset
 
+from scripts.profile.memdual_packing import align_packs, capacity_rounds, packing_plan_stats
 from scripts.profile.run_memdual_matrix import REFERENCE_GPU
 from veomni.arguments import parse_args
-from veomni.data.diffusion.anchor_batching import AnchorStepSampler
 from veomni.distributed.parallel_state import use_parallel_state
 from veomni.distributed.sequence_parallel.ulysses import observe_ulysses_waits
 from veomni.ops.kernels.attention.kvf_nvshmem import (
@@ -48,7 +48,8 @@ class SyntheticDataConfig:
 class BenchmarkConfig:
     """Select the MemDual ablation and measurement window."""
 
-    mode: Literal["baseline", "kvf", "anchor", "combined"] = "combined"
+    mode: Literal["baseline", "kvf", "anchor", "combined", "spfhp", "bfd"] = "combined"
+    tune_fixed_target: bool = False
     data_source: Literal["real", "synthetic", "metadata"] = "real"
     shuffle_real_samples: bool = False
     real_dataset_mix_path: str = ""
@@ -82,7 +83,7 @@ class BenchmarkArguments(VeOmniDiTArguments):
 def configure_benchmark(args):
     """Apply one ablation before constructing the training runtime."""
     bench = args.benchmark
-    if bench.mode not in ("baseline", "kvf", "anchor", "combined"):
+    if bench.mode not in ("baseline", "kvf", "anchor", "combined", "spfhp", "bfd"):
         raise ValueError(f"Unknown benchmark mode {bench.mode!r}.")
     if bench.data_source not in ("real", "synthetic", "metadata"):
         raise ValueError(f"Unknown benchmark data source {bench.data_source!r}.")
@@ -126,12 +127,17 @@ def configure_benchmark(args):
     else:
         args.model.model_config["kvf_query_blocks"] = 0
 
+    if bench.mode in ("spfhp", "bfd"):
+        # The synthetic smoke config also contains a fixed target for its baseline.
+        bench.fixed_target_runtime = bench.fixed_target_runtime_ms = None
+    if bench.tune_fixed_target and (bench.mode != "baseline" or bench.fixed_target_runtime is None):
+        raise ValueError("Fixed-target tuning requires a baseline with a runtime budget.")
     fixed_target = bench.fixed_target_runtime
     if fixed_target is not None and (not math.isfinite(fixed_target) or fixed_target <= 0):
         raise ValueError("Fixed runtime target must be finite and positive.")
     if bench.fixed_target_runtime_ms is not None and (fixed_target is None or bench.fixed_target_runtime_ms <= 0):
         raise ValueError("A millisecond runtime budget requires a positive fixed packing target.")
-    if with_anchor or fixed_target is not None:
+    if with_anchor or bench.mode in ("spfhp", "bfd") or fixed_target is not None:
         if args.data.anchor_batching is None:
             raise ValueError("Anchor or fixed-target packing needs data.anchor_batching calibration.")
     else:
@@ -232,6 +238,10 @@ class SyntheticWanRuntime(DiTModelRuntime):
 def _fixed_target_rounds(lengths, config, target, dp_size, sp_size):
     """Greedily fill DP packs under one fixed runtime target and a memory limit."""
     costs = [(length + sp_size - 1) // sp_size * sp_size for length in lengths]
+    if any(type(length) is not int or length <= 0 for length in lengths) or any(
+        cost > config.max_pack_tokens for cost in costs
+    ):
+        raise ValueError("Each sample must have a positive integer length and fit the SP-padded token budget.")
     a, b, c = config.runtime_coefficients
     runtimes = [(a * length + b) * length + c for length in lengths]
     rounds = []
@@ -262,7 +272,7 @@ def _fixed_target_rounds(lengths, config, target, dp_size, sp_size):
                 packs.append(pack)
                 remaining = skipped
             rounds.append(packs)
-    return rounds
+    return rounds, remaining
 
 
 class MemDualBenchmarkTrainer(DiTTrainer):
@@ -330,26 +340,24 @@ class MemDualBenchmarkTrainer(DiTTrainer):
                 return [lengths[index] for index in dataset.indices]
         return lengths
 
-    def _setup_anchor_plan(self):
-        super()._setup_anchor_plan()
+    def _plan_packed_rounds(self, lengths, dp_size, sp_size, config):
         args = self.base.args
-        target = args.benchmark.fixed_target_runtime
-        if self.anchor_sampler is None or target is None or args.benchmark.mode in ("anchor", "combined"):
-            return
-        parallel = self.base.model.parallel_state
-        rounds = _fixed_target_rounds(
-            self.anchor_lengths, args.data.anchor_batching, target, parallel.dp_size, parallel.sp_size
-        )
-        self.anchor_sampler = AnchorStepSampler(
-            rounds,
-            parallel.dp_rank,
-            parallel.dp_size,
-            args.train.gradient_accumulation_steps,
-            args.data.dataloader.shuffle,
-            args.train.seed,
-        )
-        args._train_steps = len(self.anchor_sampler)
-        self.base.train_steps = args.train_steps
+        bench = args.benchmark
+        if bench.mode in ("spfhp", "bfd"):
+            return capacity_rounds(lengths, config.max_pack_tokens, dp_size, sp_size, args.train.seed, bench.mode)
+        if bench.mode in ("anchor", "combined") or bench.fixed_target_runtime is None:
+            return super()._plan_packed_rounds(lengths, dp_size, sp_size, config)
+        if not bench.tune_fixed_target:
+            return _fixed_target_rounds(lengths, config, bench.fixed_target_runtime, dp_size, sp_size)
+        # Every candidate must time the same rows, even when the final DP round is short.
+        count = len(lengths) // dp_size * dp_size
+        rounds, tail = _fixed_target_rounds(lengths[:count], config, bench.fixed_target_runtime, dp_size, sp_size)
+        if tail:
+            packs = [pack for group in rounds for pack in group] + [[i] for i in tail]
+            if align_packs(packs, dp_size):
+                raise RuntimeError("Fixed-target tuning lost samples from its DP-aligned input.")
+            rounds = [packs[i : i + dp_size] for i in range(0, len(packs), dp_size)]
+        return rounds, list(range(count, len(lengths)))
 
     def on_step_begin(self, micro_batches=None):
         """Count each offline sample once across its Ulysses group."""
@@ -432,7 +440,7 @@ def _reserve_benchmark_kvf(trainer, bench):
 def run_benchmark(trainer, bench):
     """Measure an uninstrumented training window and optionally collect KVF waits."""
     total_steps = trainer.base.train_steps
-    steps = bench.steps or total_steps
+    steps = total_steps if bench.tune_fixed_target else bench.steps or total_steps
     if steps > total_steps or bench.warmup_steps > total_steps or steps < 1:
         raise ValueError(f"The loader provides {total_steps} steps; adjust benchmark.steps or warmup_steps.")
 
@@ -487,6 +495,8 @@ def run_benchmark(trainer, bench):
         if uses_anchor
         else "fixed_runtime"
         if bench.fixed_target_runtime is not None
+        else bench.mode
+        if bench.mode in ("spfhp", "bfd")
         else "fixed_samples",
         "fixed_target_runtime": bench.fixed_target_runtime if not uses_anchor else None,
         "fixed_target_runtime_ms": bench.fixed_target_runtime_ms if not uses_anchor else None,
@@ -507,6 +517,15 @@ def run_benchmark(trainer, bench):
         "e2e_ms_per_step": 1000 * seconds / steps,
         "samples_per_second": samples / seconds,
     }
+
+    if rank == 0 and getattr(trainer, "anchor_sampler", None) is not None:
+        # Whole-plan proxies computed outside the timed window. Sequences attend independently.
+        result["packing_plan"] = packing_plan_stats(
+            trainer.anchor_sampler.rounds,
+            trainer.anchor_lengths,
+            parallel.sp_size,
+            trainer.base.args.data.anchor_batching.max_pack_tokens,
+        )
 
     if bench.measure_exposed_wait:
         tracker = _ExposedWaits()
@@ -541,11 +560,13 @@ def main():
         _reserve_benchmark_kvf(trainer, args.benchmark)
         result = run_benchmark(trainer, args.benchmark)
         close_nvshmem_kvf()
-        if dist.get_rank() == 0:
+        if dist.get_rank() == 0 or (args.benchmark.tune_fixed_target and int(os.environ["LOCAL_RANK"]) == 0):
             payload = json.dumps(result, indent=2)
             print(payload, flush=True)
             if args.benchmark.output:
                 path = Path(args.benchmark.output)
+                if args.benchmark.tune_fixed_target:
+                    path = path.with_suffix(f".node{os.environ.get('GROUP_RANK', '0')}.json")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(payload + "\n")
     finally:

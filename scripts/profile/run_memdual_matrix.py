@@ -11,7 +11,7 @@ import random
 import re
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +24,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXED_MODES = ("baseline", "kvf")
-ANCHOR_MODES = ("anchor", "combined")
+ANCHOR_MODES = ("anchor", "combined", "spfhp", "bfd")
 FIXED_TARGET_MS = (50_000, 100_000, 150_000, 200_000)
 REFERENCE_GPU = "NVIDIA H800 80GB"
 H800_SXM_DENSE_BF16_FLOPS_PER_SECOND = 989.5e12
@@ -202,8 +202,7 @@ def parse_args():
         for kind, cp_size in EXTRA_KVF_CP.items()
         if args.nodes == 2 and not args.skip_extra_kvf_cp and cp_size // 2 <= args.gpus_per_node
     }
-    baseline_runs = len(FIXED_TARGET_MS) if args.fixed_target_runtime is None else 1
-    packing_runs = (1 + len(args.trace_ratios)) * (baseline_runs + len(ANCHOR_MODES)) + len(FIXED_MODES)
+    packing_runs = (1 + len(args.trace_ratios)) * (1 + len(ANCHOR_MODES)) + len(FIXED_MODES)
     fixed_runs = len(FIXED_MODES) * len(args.kvf_seconds)
     runs = 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs
     if not 0 <= args.node_rank < args.nodes or not 1 <= args.master_port <= 65536 - runs:
@@ -604,8 +603,12 @@ def main():
             fixed = write_config(args, model, workload, cp_size, dp_replicas=1, seconds=seconds)
             configs.append((fixed, FIXED_MODES, cp_size, 1))
 
+    if not args.bandwidth_only or args.dry_run:
+        configs = select_fixed_targets(args, configs)
     if not args.bandwidth_only:
         launch_configs(args, configs, args.out_dir)
+        if args.node_rank == 0 and not args.dry_run:
+            plot_packing_results(args, configs)
     if not args.skip_bandwidth:
         appendix = []
         for config, modes, cp, dp in configs:
@@ -621,7 +624,101 @@ def main():
         else:
             if fabrics is None:
                 fabrics = discover(args.nodes, args.peer, args.gpus_per_node)
-            run_sweep(args, appendix, fabrics, launch_configs)
+            run_sweep(args, appendix, fabrics, launch_configs, select_fixed_targets if args.bandwidth_only else None)
+
+
+def select_fixed_targets(args, configs):
+    """Choose one native-bandwidth target per model/workload/placement for all subsequent comparisons."""
+    groups = defaultdict(list)
+    for case in configs:
+        path, _, cp, dp = case
+        if path.parent.parent.name == "fixed_target":
+            groups[path.parents[2], cp, dp].append(case)
+    excluded = set()
+    previews = {}
+    tuning = args.out_dir / "fixed_target_tuning"
+    for (workload, cp, dp), cases in groups.items():
+        candidates = []
+        if len(cases) == 1:
+            winner = cases[0][0]
+        elif args.dry_run:
+            print(
+                f"{workload.relative_to(args.out_dir)}: tune {len(cases)} fixed targets on the same full input "
+                "at native bandwidth; the measured winner will be replayed."
+            )
+            winner = cases[0][0]
+            previews[winner] = workload / "fixed_target" / "selected-at-runtime" / winner.name
+        else:
+            launch_configs(args, cases, tuning, ("--", "--benchmark.tune_fixed_target", "true"))
+            for path, _, _, _ in cases:
+                result_path = tuning / path.parent.relative_to(args.out_dir) / f"baseline.node{args.node_rank}.json"
+                metrics = json.loads(result_path.read_text())
+                elapsed = metrics["e2e_seconds"]
+                if not math.isfinite(elapsed) or elapsed <= 0 or metrics["samples"] < 1:
+                    raise ValueError(f"Invalid fixed-target tuning measurement in {result_path}")
+                candidates.append(
+                    dict(
+                        budget=path.parent.name,
+                        samples=metrics["samples"],
+                        seconds=elapsed,
+                        result=str(result_path.relative_to(args.out_dir)),
+                    )
+                )
+            if len({row["samples"] for row in candidates}) != 1:
+                raise ValueError(f"Fixed-target tuning did not cover the same number of videos for {workload}.")
+            best = min(range(len(cases)), key=lambda i: candidates[i]["seconds"])
+            winner = cases[best][0]
+        excluded.update(path for path, _, _, _ in cases if path != winner)
+        if args.node_rank == 0 and not args.dry_run:
+            fixed = json.loads(winner.read_text())["benchmark"]
+            selection = dict(
+                cp=cp,
+                dp=dp,
+                budget=winner.parent.name,
+                fixed_target_runtime=fixed["fixed_target_runtime"],
+                fixed_target_runtime_ms=fixed["fixed_target_runtime_ms"],
+                candidates=candidates,
+            )
+            (workload / "fixed_target_selection.json").write_text(json.dumps(selection, indent=2) + "\n")
+    return [(previews.get(path, path), modes, cp, dp) for path, modes, cp, dp in configs if path not in excluded]
+
+
+def plot_packing_results(args, configs):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    comparisons = defaultdict(lambda: defaultdict(dict))
+    for path, modes, _, _ in configs:
+        fixed = path.parent.parent.name == "fixed_target"
+        if not fixed and "anchor" not in modes:
+            continue
+        workload = path.parents[2] if fixed else path.parent
+        trace = workload.parent.name == "synthetic_trace"
+        directory = workload.parent if trace else workload
+        for mode in modes:
+            label = mode
+            if fixed:
+                label = "Fixed Target" if trace else f"Fixed Target ({path.parent.name})"
+            comparisons[directory][label][workload.name] = json.loads((path.parent / f"{mode}.json").read_text())
+
+    for directory, series in comparisons.items():
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), layout="constrained")
+        for ax, key, unit in zip(axes, ("e2e_ms_per_step", "samples_per_second"), ("Step time (ms)", "Videos/s")):
+            if directory.name == "synthetic_trace":
+                for label, mixtures in series.items():
+                    ax.plot(list(mixtures), [row[key] for row in mixtures.values()], "o-", label=label)
+                ax.tick_params(axis="x", labelrotation=35)
+                ax.set(xlabel="Video length mixture (long / medium / short)", ylabel=unit)
+            else:
+                ax.barh(list(series), [points[directory.name][key] for points in series.values()])
+                ax.set_xlabel(unit)
+        if directory.name == "synthetic_trace":
+            axes[-1].legend(fontsize="small")
+        fig.suptitle(str(directory.relative_to(args.out_dir)))
+        fig.savefig(directory / "packing_comparison.png", dpi=160)
+        plt.close(fig)
 
 
 def launch_configs(args, configs, output, options=()):

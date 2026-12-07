@@ -128,7 +128,7 @@ def save_curves(root, rows):
     workloads = defaultdict(lambda: defaultdict(list))
     for row in rows:
         case, _, budget = row["workload"].partition("/fixed_target/")
-        label = f"{row['mode']} {budget}".strip()
+        label = f"Fixed Target ({budget})" if budget else row["mode"]
         workloads[row["link"], case][label].append(row)
     for (link, case), series in workloads.items():
         if len({p["level"] for points in series.values() for p in points}) < 2:
@@ -252,7 +252,7 @@ def new_run_directory(parent):
     return root
 
 
-def run_sweep(args, configs, fabrics, launch):
+def run_sweep(args, configs, fabrics, launch, select_cases=None):
     if not fabrics:
         return
     root = args.out_dir.parent if args.bandwidth_only else new_run_directory(args.out_dir)
@@ -262,6 +262,7 @@ def run_sweep(args, configs, fabrics, launch):
     for config in configs:
         placements[config[2:]].append(config)
     rows = []
+    selected = {}
 
     def terminate(signum, frame):
         raise SystemExit(128 + signum)
@@ -295,6 +296,12 @@ def run_sweep(args, configs, fabrics, launch):
                 if len(initial) < 2:
                     continue
 
+                # All link controls have been restored after preflight. For a standalone
+                # appendix, tune once at native bandwidth only after a fabric qualifies.
+                if select_cases is not None:
+                    if (cp, dp) not in selected:
+                        selected[cp, dp] = select_cases(args, cases)
+                    cases = selected[cp, dp]
                 for repeat in range(1, args.bandwidth_repeats + 1):
                     for level in initial if repeat % 2 else reversed(initial):
                         stage = f"repeat-{repeat}"

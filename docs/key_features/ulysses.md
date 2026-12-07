@@ -511,16 +511,15 @@ default `benchmark.data_source: real` reads a map-style dataset of Wan
 offline embeddings from `data.train_path` and requires
 `train.training_task: offline_training`. Use `data.anchor_batching` for the
 length sidecar, memory budget, and runtime calibration. Choose
-`--benchmark.mode baseline`, `kvf`, `anchor`, or `combined`. Each invocation
+`--benchmark.mode baseline`, `kvf`, `anchor`, `combined`, `spfhp`, or `bfd`. Each invocation
 builds a fresh model and runs one ablation. To compare against fixed-runtime
-packing, provide the same `--benchmark.fixed_target_runtime` to all four
-invocations. The baseline and KVF-only runs then use greedy packing under
+packing, set `--benchmark.fixed_target_runtime` for the baseline and KVF-only modes. The baseline and KVF-only runs then use greedy packing under
 that target and the Anchor memory budget, with an over-target sample in
 its own pack. If the flag is omitted, those two modes use VeOmni's
 fixed-sample loader.
 
 Use `--benchmark.reference_attention async_ulysses` for the Async Ulysses
-reference. It applies to the `baseline` and `anchor` modes, which use the
+reference. It applies to the `baseline`, `anchor`, `spfhp` and `bfd` modes, which use the
 built-in DiT async QKV and output-projection ops with the same Wan model.
 The default `ulysses` selects synchronous Ulysses. The `kvf` and
 `combined` modes use the hybrid backend by default. Install
@@ -552,7 +551,7 @@ can reduce the required block size. For very long metadata inputs, set a
 `--metadata-max-seconds` that fits the device budget. Leave headroom for
 NVSHMEM runtime overhead and ordinary training allocations.
 
-The launcher runs the four ablations in sequence with Async Ulysses as
+The launcher runs the six modes in sequence with Async Ulysses as
 the reference. With two eight-GPU nodes it sets Ulysses 8 and DP 2,
 placing four GPUs from each node in each Ulysses group. Both nodes need
 the same checkout, training YAML, data paths and Python environment.
@@ -574,7 +573,7 @@ Use `--benchmark.fixed_target_runtime` there for a fixed-runtime packing
 reference. Run `bash scripts/profile/run_memdual.sh --help` for the full
 launcher options.
 
-To smoke-test all four modes on four local NVIDIA GPUs with generated
+To smoke-test all six modes on four local NVIDIA GPUs with generated
 latents and text embeddings and randomly initialized Wan weights, run
 
 ```bash
@@ -610,8 +609,8 @@ three video datasets. It runs the following workloads for each model.
 | --- | --- | --- |
 | Fixed-length synthetic, per duration | `baseline`, `kvf` | `synthetic_fixed/<seconds>s/` |
 | Fixed-length synthetic, larger cross-node CP | `baseline`, `kvf` | `synthetic_fixed_cp<cp>/<seconds>s/` |
-| Trace-derived synthetic, per ratio | `anchor`, `combined`, four `baseline` runs | `synthetic_trace/L<l>_M<m>_S<s>/` |
-| Dataset metadata with generated latents | `baseline`, `kvf`, `anchor`, `combined`, four fixed-target `baseline` runs | `metadata/` |
+| Trace-derived synthetic, per ratio | `spfhp`, `bfd`, `anchor`, `combined`, selected fixed target | `synthetic_trace/L<l>_M<m>_S<s>/` |
+| Dataset metadata with generated latents | `baseline`, `kvf`, `spfhp`, `bfd`, `anchor`, `combined`, selected fixed target | `metadata/` |
 
 #### Bandwidth sensitivity appendix
 
@@ -713,10 +712,48 @@ raw calibration trials, training logs and metrics JSON.
 The fixed-length pair uses one video per microbatch with async Ulysses
 for the baseline. The metadata KVF-only comparison also uses one video
 per microbatch for both KVF and its Async Ulysses baseline.
-For metadata and trace-derived workloads, `anchor` (Anchor Batching +
-Async Ulysses) and `combined` (Anchor Batching + KVF) share the same
-four fixed-pack + Async Ulysses baselines. Each budget is run once
-per workload and saved under `fixed_target/<budget>ms/`.
+For mixed-length workloads, `spfhp`, `bfd` and Fixed Target use the same
+Async Ulysses attention backend as `anchor`. The end-to-end `combined` mode
+adds KVF to Anchor Batching. All packers use the same per-video SP-rounded
+token costs and limit. Videos retain their own attention boundaries.
+The two capacity-only baselines plan offline over the available videos.
+Their token limit constrains the length-dependent activation footprint.
+Within each video, attention work grows quadratically with length. For
+example, one 8K video and four 2K videos occupy the same token budget,
+but the 8K video contributes four times as much attention work under the
+ΣL² model. Neither packing rule accounts for this difference when assigning
+work to DP replicas.
+
+- **SPFHP** counts videos at each length and processes that histogram from
+  longest to shortest. It extends the shortest feasible pack pattern in bulk
+  and creates singleton patterns for the outstanding count when none fits.
+  Packing depth is unrestricted. [Krell et al., §3.1.1](https://arxiv.org/pdf/2107.02027#page=3)
+- **BFD** processes videos longest first and chooses the open pack with the
+  smallest remaining capacity that can hold each video. Inputs are whole
+  videos that already fit the capacity. [Ding et al., §3.1](https://proceedings.mlr.press/v235/ding24f.html)
+
+To fill a final DP round the capacity-only baselines split multi-video packs
+when possible. If there are too few videos for another round, they omit the
+smallest tail packs. The completed packs are shuffled with the training seed,
+then consecutive packs are assigned to DP replicas. The packing-plan JSON
+reports videos covered and omitted, mean SP-rounded token fill, and mean
+over rounds of `max_rank(ΣL²) / mean_rank(ΣL²)` for unpadded video lengths.
+The last quantity estimates attention work imbalance. Wall-clock step time
+and videos/s are measured separately.
+
+**Fixed Target selection.** For each model, workload and CP/DP placement, the
+matrix times the four existing τ candidates on native bandwidth using the
+same full DP-aligned prefix of the workload and ordinary untimed warmup.
+Selection minimizes slowest-rank elapsed time for that fixed set of videos.
+The winner is then rerun with the ordinary measurement window and reused
+at every bandwidth point. The first candidate wins an exact tie.
+`fixed_target_selection.json` records the winner, candidate times and sample
+counts, with raw tuning logs under `fixed_target_tuning/`. A single custom
+τ bypasses tuning. Each model writes `metadata/packing_comparison.png` for
+the main experiment and `synthetic_trace/packing_comparison.png` for the trace mixtures. Both
+show step time and videos/s. The trace figure connects the chosen Fixed
+Target for each mixture into one series.
+
 Each experiment writes one `<mode>.json` and a `<mode>.node<N>.log` for each node.
 Matrix output and node logs identify NVIDIA H800 80GB as the reference GPU.
 The JSON records this label in `reference_gpu` and the CUDA-reported device name in each `rank_placement` entry.
@@ -760,7 +797,7 @@ The benchmark generates random latent posteriors and text embeddings.
 The mixture uses `--dataset-ratios A:B:C` in `--datasets` order,
 with `1:1:1` as the default. It samples without replacement up to
 `--metadata-samples` (5,000 clips by default), preserving the ratio.
-Both models use the same sampled video lengths, and all four modes use
+Both models use the same sampled video lengths, and all packing modes use
 the same ordered latent-frame manifest for their model. The packers
 can change the order and number of samples processed in the measured
 window. Result JSON records the mix, excluded clip counts, and latent-frame

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from scripts.profile.memdual_packing import capacity_rounds, packing_plan_stats
 from veomni.data.diffusion.anchor_batching import (
     AnchorBatchingConfig,
     AnchorStepSampler,
@@ -24,6 +25,29 @@ def test_anchor_rounds_keep_the_longest_sample_alone_and_balance_shorts():
     short_rounds, dropped = plan_anchor_rounds([7, 6, 5, 4, 3, 2, 1, 1, 1], 3, 1, config)
     assert short_rounds == [[[0, 5], [1, 4], [2, 3]], [[6], [7], [8]]]
     assert not dropped
+
+
+def test_capacity_baselines_distinguish_shortest_pack_from_tightest_fit():
+    lengths = [8, 7, 3]
+    for mode, expected in (("spfhp", [[3, 7], [8]]), ("bfd", [[3, 8], [7]])):
+        rounds, tail = capacity_rounds(lengths, 12, 2, 1, 42, mode)
+        assert not tail
+        assert sorted(sorted(lengths[i] for i in p) for p in rounds[0]) == expected
+    # SPFHP opens a whole outstanding histogram bin at once, including repeated lengths.
+    rounds, _ = capacity_rounds([2] * 8, 8, 1, 1, 42, "spfhp")
+    assert len(rounds) == 8
+
+
+@pytest.mark.parametrize("mode", ["spfhp", "bfd"])
+def test_capacity_baselines_preserve_samples_and_sp_budget_when_aligning_dp(mode):
+    lengths = [7, 5, 5, 3, 3, 1, 1, 1]
+    rounds, tail = capacity_rounds(lengths, 12, 3, 2, 42, mode)
+    assert sorted(tail + [i for row in rounds for pack in row for i in pack]) == list(range(len(lengths)))
+    assert all(len(row) == 3 for row in rounds)
+    assert all(pack and sum((lengths[i] + 1) // 2 * 2 for i in pack) <= 12 for row in rounds for pack in row)
+    stats = packing_plan_stats([[[0], [1, 2, 3, 4]]], [8, 2, 2, 2, 2], 1, 8)
+    assert stats["mean_token_fill"] == 1
+    assert stats["mean_dp_max_over_mean_sum_l2"] == pytest.approx(1.6)
 
 
 def test_anchor_replicas_agree_on_microsteps_and_global_sample_count():

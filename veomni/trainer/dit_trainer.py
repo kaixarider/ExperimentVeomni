@@ -463,6 +463,9 @@ class DiTTrainer:
     def _load_anchor_lengths(self, config):
         return json.loads(Path(config.lengths_path).read_text())
 
+    def _plan_packed_rounds(self, lengths, dp_size, sp_size, config):
+        return plan_anchor_rounds(lengths, dp_size, sp_size, config)
+
     def _setup_anchor_plan(self):
         args = self.base.args
         config = args.data.anchor_batching
@@ -476,7 +479,7 @@ class DiTTrainer:
             self.anchor_lengths = self._load_anchor_lengths(config)
             if not isinstance(self.anchor_lengths, list) or len(self.anchor_lengths) != len(self.base.train_dataset):
                 raise ValueError("Anchor Batching requires a JSON list of lengths in mapping-dataset order.")
-            rounds, dropped = plan_anchor_rounds(self.anchor_lengths, parallel.dp_size, parallel.sp_size, config)
+            rounds, dropped = self._plan_packed_rounds(self.anchor_lengths, parallel.dp_size, parallel.sp_size, config)
             if not rounds:
                 raise ValueError("Anchor Batching needs at least one sample per data-parallel replica.")
             self.anchor_sampler = AnchorStepSampler(
@@ -489,9 +492,7 @@ class DiTTrainer:
             )
             args._train_steps = len(self.anchor_sampler)
             self.base.train_steps = args.train_steps
-            logger.info_rank0(
-                f"Anchor Batching planned {len(rounds)} DP rounds and dropped {len(dropped)} tail samples."
-            )
+            logger.info_rank0(f"Packing planned {len(rounds)} DP rounds and dropped {len(dropped)} tail samples.")
 
     def _build_dataloader(self):
         """Build the fixed or anchor-planned DiT dataloader."""
