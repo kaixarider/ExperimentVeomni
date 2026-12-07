@@ -821,6 +821,17 @@ fixed-length and trace-derived runs.
   settings. By default the matrix runs all eight long:medium:short ratios
   from Figure 12. For example, use `--trace-ratios 1:3:6 1:0:49` to run
   the two short-heavy mixes.
+- Add `--short-skew-sweep` for a controlled comparison with zero medium
+  videos. Long:short ratios of 1:1, 1:4, 1:9, 1:24 and 1:49 give 50%, 80%,
+  90%, 96% and 98% short videos. Each mixture has the same total number of
+  videos. The length bins, per-bin random seeds, pack budget and long
+  boundary stay fixed within a model. The default budget and boundary for
+  this sweep derive from the configured maximum duration. Each mixture
+  tunes its own Fixed Target on the identical cohort used by Anchor, SPFHP,
+  BFD and No packing. In `synthetic_short_skew/packing_comparison.png`,
+  compare each baseline’s makespan divided by Anchor’s at each short-video
+  share. A rising ratio indicates increasing relative benefit. Raw seconds
+  across mixtures also reflect the change in total training work.
 - Synthetic workloads use 500 samples by default. If you change
   `--synthetic-samples`, choose a count divisible by each selected reduced
   ratio's sum. For all three workloads, the launcher converts video lengths

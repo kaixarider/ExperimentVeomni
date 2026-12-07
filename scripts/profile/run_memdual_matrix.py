@@ -31,6 +31,7 @@ H800_SXM_DENSE_BF16_FLOPS_PER_SECOND = 989.5e12
 KVF_SECONDS = (14, 21, 28, 35)
 EXTRA_KVF_CP = {"t2v": 10, "ti2v": 12}
 TRACE_RATIOS = ((1, 0, 49), (1, 3, 6), (1, 49, 50), (1, 6, 3), (3, 1, 6), (3, 6, 1), (6, 1, 3), (6, 3, 1))
+SHORT_SKEW_RATIOS = ((1, 0, 1), (1, 0, 4), (1, 0, 9), (1, 0, 24), (1, 0, 49))
 VIDEO_FPS = 25
 DATA_SEED = 42
 DURATION_COLUMNS = ("seconds", "duration", "timestamp")
@@ -141,6 +142,11 @@ def parse_args():
         help="Skip the additional two-node KVF pairs at CP 10 (T2V) and CP 12 (TI2V).",
     )
     parser.add_argument(
+        "--short-skew-sweep",
+        action="store_true",
+        help="Append a controlled long/short sweep from 50 to 98 percent short videos, at fixed pack capacity.",
+    )
+    parser.add_argument(
         "--trace-ratios",
         type=parse_ratio,
         nargs="+",
@@ -200,14 +206,15 @@ def parse_args():
     ):
         parser.error("--fixed-target-runtime must be finite and positive.")
     args.trace_ratios = list(dict.fromkeys(args.trace_ratios))
-    if args.synthetic_samples < 1 or any(args.synthetic_samples % sum(ratio) for ratio in args.trace_ratios):
+    ratios = args.trace_ratios + (list(SHORT_SKEW_RATIOS) if args.short_skew_sweep else [])
+    if args.synthetic_samples < 1 or any(args.synthetic_samples % sum(ratio) for ratio in ratios):
         parser.error("--synthetic-samples must be a positive multiple of each reduced trace ratio total.")
     args.extra_kvf_cp = {
         kind: cp_size
         for kind, cp_size in EXTRA_KVF_CP.items()
         if args.nodes == 2 and not args.skip_extra_kvf_cp and cp_size // 2 <= args.gpus_per_node
     }
-    packing_runs = (1 + len(args.trace_ratios)) * (1 + len(ANCHOR_MODES)) + len(FIXED_MODES) + len(args.trace_ratios)
+    packing_runs = 1 + len(ANCHOR_MODES) + len(FIXED_MODES) + len(ratios) * (2 + len(ANCHOR_MODES))
     fixed_runs = len(FIXED_MODES) * len(args.kvf_seconds)
     runs = 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs
     if not 0 <= args.node_rank < args.nodes or not 1 <= args.master_port <= 65536 - runs:
@@ -455,8 +462,19 @@ def write_config(
         args, model, seconds=seconds, trace_ratio=trace_ratio, metadata_frames=frames
     )
     padded_longest = math.ceil(longest / ulysses_size) * ulysses_size
-    budget = args.max_pack_tokens if args.max_pack_tokens is not None else padded_longest
-    boundary = args.long_boundary if args.long_boundary is not None else math.ceil(longest / 2)
+    reference_length = longest
+    if Path(workload).parts[0] == "synthetic_short_skew":
+        # Rare long samples can change the observed maximum. Fix the capacity and
+        # long-sequence boundary across mixtures using the duration ceiling.
+        pt, ph, pw = model.patch_size
+        max_frames = latent_frames(model, args.trace_max_seconds * VIDEO_FPS)
+        reference_length = (max_frames // pt) * (synthetic["latent_height"] // ph) * (synthetic["latent_width"] // pw)
+    budget = (
+        args.max_pack_tokens
+        if args.max_pack_tokens is not None
+        else math.ceil(reference_length / ulysses_size) * ulysses_size
+    )
+    boundary = args.long_boundary if args.long_boundary is not None else math.ceil(reference_length / 2)
     if budget < padded_longest or boundary < 1:
         raise ValueError(
             f"{model.kind}/{workload} needs a pack budget ≥ {padded_longest} and positive packing settings."
@@ -595,10 +613,13 @@ def main():
         for seconds in args.kvf_seconds:
             fixed = write_config(args, model, f"synthetic_fixed/{seconds}s", ulysses_size, seconds=seconds)
             configs.append((fixed, FIXED_MODES, ulysses_size, 2))
-        for ratio in args.trace_ratios:
-            long, medium, short = ratio
-            workload = f"synthetic_trace/L{long}_M{medium}_S{short}"
-            configs.extend(packing_configs(args, model, workload, ulysses_size, trace_ratio=ratio))
+        traces = [("synthetic_trace", args.trace_ratios)]
+        if args.short_skew_sweep:
+            traces.append(("synthetic_short_skew", SHORT_SKEW_RATIOS))
+        for group, ratios in traces:
+            for long, medium, short in ratios:
+                workload = f"{group}/L{long}_M{medium}_S{short}"
+                configs.extend(packing_configs(args, model, workload, ulysses_size, trace_ratio=(long, medium, short)))
 
     for model in models:
         if model.kind not in args.extra_kvf_cp:
@@ -702,7 +723,7 @@ def plot_packing_results(args, configs):
         if not fixed and "anchor" not in modes:
             continue
         workload = path.parents[2] if fixed else path.parent
-        trace = workload.parent.name == "synthetic_trace"
+        trace = workload.parent.name in ("synthetic_trace", "synthetic_short_skew")
         directory = workload.parent if trace else workload
         for mode in modes:
             label = "No packing" if mode == "baseline" else mode
@@ -712,6 +733,8 @@ def plot_packing_results(args, configs):
 
     for directory, series in comparisons.items():
         anchors = series["anchor"]
+        skew = directory.name == "synthetic_short_skew"
+        trace = skew or directory.name == "synthetic_trace"
         fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), layout="constrained")
         for label, mixtures in series.items():
             seconds, normalized = [], []
@@ -722,17 +745,23 @@ def plot_packing_results(args, configs):
                 seconds.append(row["makespan_seconds"])
                 normalized.append(seconds[-1] / anchor["makespan_seconds"])
             for ax, values in zip(axes, (seconds, normalized)):
-                if directory.name == "synthetic_trace":
+                if skew:
+                    shorts = [int(mix.split("_S")[1]) for mix in mixtures]
+                    percentages = [100 * n / (1 + n) for n in shorts]
+                    ax.plot(percentages, values, "o-", label=label)
+                elif trace:
                     ax.plot(list(mixtures), values, "o-", label=label)
                 else:
                     ax.barh(label, values[0])
         for ax, unit in zip(axes, ("Makespan (s)", "Normalized makespan (Anchor = 1)")):
-            if directory.name == "synthetic_trace":
+            if skew:
+                ax.set(xlabel="Short videos (%)", ylabel=unit)
+            elif trace:
                 ax.tick_params(axis="x", labelrotation=35)
                 ax.set(xlabel="Video length mixture (long / medium / short)", ylabel=unit)
             else:
                 ax.set_xlabel(unit)
-        if directory.name == "synthetic_trace":
+        if trace:
             axes[-1].legend(fontsize="small")
         fig.suptitle(str(directory.relative_to(args.out_dir)))
         fig.savefig(directory / "packing_comparison.png", dpi=160)

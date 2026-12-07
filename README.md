@@ -42,6 +42,7 @@ Mixed workloads compare `anchor` and `combined` with SPFHP, BFD and a single
 Fixed Target. The matrix tunes the 50, 100, 150 and 200 second H800 budgets
 at native bandwidth on the same videos and reuses the fastest τ throughout the sweep.
 Each run saves a log per node and a metrics JSON under `result/<model>/<workload>/`.
+Add `--short-skew-sweep` to compare 50%, 80%, 90%, 96% and 98% short videos at a fixed pack capacity, with medium videos excluded.
 Mixed-length runs report the makespan of the same DP-aligned video cohort and normalize it to Anchor. Fixed-duration KVF runs default to 5 warmup and 20 measured steps.
 The matrix then checks for controllable NVLink or multi-port InfiniBand and
 appends bandwidth curves for the same workloads. Add `--bandwidth-only` to
