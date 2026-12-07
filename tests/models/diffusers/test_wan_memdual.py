@@ -1,4 +1,4 @@
-"""Combined packed Wan, KVF, checkpoint recomputation, and FSDP2 parity."""
+"""Dense video batches with Wan, KVF, checkpoint recomputation, and FSDP2 parity."""
 
 from contextlib import nullcontext
 from functools import partial
@@ -34,7 +34,7 @@ from veomni.utils.import_utils import is_package_available
 def _samples():
     generator = torch.Generator().manual_seed(93)
     samples = []
-    for frames, width in ((3, 6), (2, 4), (1, 6)):
+    for frames, width in ((3, 6), (2, 4), (1, 4)):
         hidden = torch.randn(1, 4, frames, 2, width, generator=generator).to(torch.bfloat16)
         context = torch.randn(1, 5, 32, generator=generator).to(torch.bfloat16)
         target = torch.randn(hidden.shape, generator=generator).to(torch.bfloat16)
@@ -157,6 +157,7 @@ def _run_train_step(model, parallel, samples, sidecar, device, expected, backend
     assert any(not torch.equal(before[name], parameter.to_local()) for name, parameter in model.named_parameters())
     runtime.clip_grad_norm = lambda: 0.0
     result = run_benchmark(trainer, benchmark)
+    assert result["video_execution"] == "dense_rows"
     assert result["steps"] == 1
     assert result["samples"] == 3
     assert result["e2e_seconds"] > 0
@@ -217,5 +218,5 @@ def test_wan_memdual_pack_on_uneven_replicas(tmp_path, backend):
     if torch.cuda.device_count() < 4 or any(torch.cuda.get_device_capability(rank)[0] < 8 for rank in range(4)):
         pytest.skip("Requires 4 visible NVIDIA SM80+ GPUs.")
     sidecar = tmp_path / "lengths.json"
-    sidecar.write_text("[9, 4, 3]")
+    sidecar.write_text("[9, 4, 2]")
     mp.spawn(_check_memdual, args=((tmp_path / "nccl").as_uri(), str(sidecar), backend), nprocs=4)

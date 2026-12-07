@@ -25,7 +25,7 @@ def _spfhp(buckets, budget):
                 pattern = (*pattern, length)
             else:
                 used, space, pattern = count, budget - length, (length,)
-            if space:
+            if (len(pattern) + 1) * pattern[0] <= budget:
                 serial += 1
                 heapq.heappush(open_strategies, (-space, -serial, pattern, used))
             else:
@@ -43,20 +43,20 @@ def _bfd(buckets, budget):
         for index in buckets[length]:
             position = bisect_left(spaces, length)
             if position == len(spaces):
-                pack, space = [], budget
+                pack, space, longest = [], budget, length
                 packs.append(pack)
             else:
                 space = spaces[position]
-                pack = by_space[space].pop()
+                pack, longest = by_space[space].pop()
                 if not by_space[space]:
                     del by_space[space]
                     spaces.pop(position)
             pack.append(index)
             space -= length
-            if space:
+            if (len(pack) + 1) * longest <= budget:
                 if space not in by_space:
                     insort(spaces, space)
-                by_space[space].append(pack)
+                by_space[space].append((pack, longest))
     return packs
 
 
@@ -82,14 +82,15 @@ def align_packs(packs, dp_size):
     return []
 
 
-def capacity_rounds(lengths, budget, dp_size, sp_size, seed, mode):
-    buckets = defaultdict(list)
+def capacity_rounds(lengths, budget, dp_size, sp_size, seed, mode, geometries):
+    shapes = defaultdict(lambda: defaultdict(list))
     for index, length in enumerate(lengths):
         cost = (length + sp_size - 1) // sp_size * sp_size
         if length <= 0 or cost > budget:
             raise ValueError(f"Sample {index} with length {length} cannot fit the {budget}-token capacity.")
-        buckets[cost].append(index)
-    packs = _spfhp(buckets, budget) if mode == "spfhp" else _bfd(buckets, budget)
+        shapes[geometries[index]][cost].append(index)
+    planner = _spfhp if mode == "spfhp" else _bfd
+    packs = [pack for buckets in shapes.values() for pack in planner(buckets, budget)]
     dropped = align_packs(packs, dp_size)
     random.Random(seed).shuffle(packs)
     return [packs[i : i + dp_size] for i in range(0, len(packs), dp_size)], dropped
@@ -147,13 +148,16 @@ def bucket_rounds(lengths, geometries, width, config, dp_size, sp_size, seed):
 
 
 def packing_plan_stats(rounds, lengths, sp_size, budget):
-    tokens = videos = packs = 0
+    tokens = padded_tokens = max_padded_tokens = videos = packs = 0
     imbalances = []
     for group in rounds:
         work = []
         for pack in group:
             sizes = [lengths[i] for i in pack]
             tokens += sum((length + sp_size - 1) // sp_size * sp_size for length in sizes)
+            padded = len(pack) * ((max(sizes) + sp_size - 1) // sp_size * sp_size)
+            padded_tokens += padded
+            max_padded_tokens = max(max_padded_tokens, padded)
             work.append(sum(length * length for length in sizes))
             videos += len(pack)
             packs += 1
@@ -163,5 +167,8 @@ def packing_plan_stats(rounds, lengths, sp_size, budget):
         omitted_videos=len(lengths) - videos,
         packs=packs,
         mean_token_fill=tokens / (packs * budget),
+        dense_padded_tokens=padded_tokens,
+        max_dense_microbatch_tokens=max_padded_tokens,
+        token_budget=budget,
         mean_dp_max_over_mean_sum_l2=sum(imbalances) / len(imbalances),
     )

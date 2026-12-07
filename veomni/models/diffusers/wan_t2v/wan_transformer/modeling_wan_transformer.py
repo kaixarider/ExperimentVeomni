@@ -41,7 +41,15 @@ except ImportError:
 
 
 logger = logging.get_logger(__name__)
-_BUCKET_KEY_MASK = ContextVar("wan_bucket_key_mask", default=None)
+
+
+@dataclass(frozen=True)
+class _DenseVideoMask:
+    keys: torch.Tensor
+    lengths: tuple[int, ...]
+
+
+_DENSE_VIDEO_MASK: ContextVar[_DenseVideoMask | None] = ContextVar("wan_dense_video_mask", default=None)
 _PACKED_SHARD_LENGTHS: ContextVar[tuple[int, ...]] = ContextVar("wan_packed_shard_lengths", default=())
 
 
@@ -184,7 +192,8 @@ class WanSPAttnProcessor(WanAttnProcessor):
         key_length: int | None = None,
         video_self_attention: bool = False,
     ) -> torch.Tensor:
-        bucket_mask = _BUCKET_KEY_MASK.get() if video_self_attention else None
+        dense = _DENSE_VIDEO_MASK.get() if video_self_attention else None
+        bucket_mask = dense.keys if dense is not None else None
         if bucket_mask is not None:
             # FA2 unpads a (batch, tokens) mask. SDPA broadcasts over heads and queries.
             attention_mask = bucket_mask if self._use_flash else bucket_mask[:, None, None, :]
@@ -277,6 +286,7 @@ class WanSPAttnProcessor(WanAttnProcessor):
         key = _wan_apply_rotary(attn.norm_k(attn.to_k(hidden_states)).unflatten(2, (attn.heads, -1)), *rotary_shard)
         key_wait = start_ulysses_exchange(key, group)
         query = _wan_apply_rotary(attn.norm_q(attn.to_q(hidden_states)).unflatten(2, (attn.heads, -1)), *rotary_shard)
+        dense = _DENSE_VIDEO_MASK.get()
         output = self.kvf(
             query,
             key,
@@ -285,6 +295,7 @@ class WanSPAttnProcessor(WanAttnProcessor):
             value_wait=value_wait,
             length=length,
             blocks=self.kvf_query_blocks,
+            lengths=dense.lengths if dense is not None else None,
             group=group,
         )
         output = output.flatten(2, 3).to(_get_weight_dtype(attn.to_out[0]))
@@ -454,7 +465,7 @@ def _wan_block_ckpt_wrapper(block, shard_lengths=(), bucket_mask=None):
     def custom_forward(*args, early_stop=None, **kwargs):
         if not shard_lengths and bucket_mask is None:
             return block(*args, **kwargs)
-        state = _PACKED_SHARD_LENGTHS if shard_lengths else _BUCKET_KEY_MASK
+        state = _PACKED_SHARD_LENGTHS if shard_lengths else _DENSE_VIDEO_MASK
         token = state.set(shard_lengths if shard_lengths else bucket_mask)
         try:
             return block(*args, **kwargs)
@@ -637,6 +648,8 @@ def WanTransformer3DModel_forward(
 def _forward_wan_bucket(self, samples):
     # Pad only time. Each clip occupies one dense batch row and all spatial
     # grids and conditioning shapes within a bucket are identical.
+    if len(samples) == 1:
+        return [_WanTransformer3DModel.forward(self, *samples[0])]
     videos, timesteps, contexts, image_contexts, image_latents, masks = zip(*samples)
     frames = [x.size(2) for x in videos]
     longest = max(frames)
@@ -675,7 +688,7 @@ def _forward_wan_bucket(self, samples):
             torch.arange((max_tokens + 7) // 8 * 8, device=hidden.device)
             < torch.tensor(lengths, device=hidden.device)[:, None]
         )
-        bucket_mask = valid[:, :max_tokens]
+        bucket_mask = _DenseVideoMask(valid[:, :max_tokens], tuple(lengths))
     hidden = _run_wan_blocks(self, hidden, context, projection, positions, bucket_mask=bucket_mask)
     output = _finish_wan_sample(self, hidden, temb, grid)
     return [output[i : i + 1, :, :f] for i, f in enumerate(frames)]
@@ -802,7 +815,7 @@ class WanTransformer3DModel(PreTrainedModel, _WanTransformerInitShim):
         ]
         if batch_videos and pack_samples:
             raise ValueError("Choose one layout per microbatch: dense video rows or sequence packing.")
-        if batch_videos and len(samples) > 1:
+        if batch_videos:
             predictions = _forward_wan_bucket(self, samples)
         elif pack_samples and len(samples) > 1:
             predictions = _forward_wan_pack(self, samples)

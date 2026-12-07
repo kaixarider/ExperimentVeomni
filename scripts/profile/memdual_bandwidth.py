@@ -335,6 +335,8 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                             workload = config.parent.relative_to(args.out_dir)
                             for mode in modes:
                                 result = json.loads((directory / workload / f"{mode}.json").read_text())
+                                if result.get("video_execution") != "dense_rows":
+                                    raise ValueError(f"Expected dense video execution for {workload}/{mode}.")
                                 rows.append(
                                     dict(
                                         link=link,
@@ -358,6 +360,7 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                                         dp=dp,
                                         workload=str(workload),
                                         mode=mode,
+                                        video_execution=result["video_execution"],
                                         makespan_seconds=result.get("makespan_seconds"),
                                         workload_digest=result.get("workload_digest"),
                                         samples=result["samples"],

@@ -684,6 +684,8 @@ def select_fixed_targets(args, configs):
             for path, _, _, _ in cases:
                 result_path = tuning / path.parent.relative_to(args.out_dir) / f"baseline.node{args.node_rank}.json"
                 metrics = json.loads(result_path.read_text())
+                if metrics.get("video_execution") != "dense_rows":
+                    raise ValueError(f"Expected dense video execution for fixed-target tuning in {result_path}.")
                 elapsed = metrics["makespan_seconds"]
                 if not math.isfinite(elapsed) or elapsed <= 0 or metrics["samples"] < 1:
                     raise ValueError(f"Invalid fixed-target tuning measurement in {result_path}")
@@ -744,6 +746,8 @@ def plot_packing_results(args, configs):
             seconds, normalized = [], []
             for mix, row in mixtures.items():
                 anchor = anchors[mix]
+                if row.get("video_execution") != "dense_rows" or anchor.get("video_execution") != "dense_rows":
+                    raise ValueError(f"Regenerate {directory}/{mix} with dense video execution before plotting.")
                 if (row["workload_digest"], row["samples"]) != (anchor["workload_digest"], anchor["samples"]):
                     raise ValueError(f"{label} and Anchor measured different inputs for {directory}/{mix}.")
                 seconds.append(row["makespan_seconds"])

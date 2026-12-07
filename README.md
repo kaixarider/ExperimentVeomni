@@ -39,7 +39,7 @@ Synthetic KVF pairs each fixed duration with an async-Ulysses baseline. The
 default matrix also runs these pairs with one cross-node Ulysses group at CP 10
 for T2V (5 GPUs per node) and CP 12 for TI2V (6 GPUs per node).
 Mixed workloads compare `anchor` and `combined` with Compute-Aware Bucketing, SPFHP, BFD and a single
-Fixed Target. The matrix tunes the 50, 100, 150 and 200 second H800 budgets
+Fixed Target. Every scheduler uses native dense video batches and the same SP-rounded, padded token budget. The matrix tunes the 50, 100, 150 and 200 second H800 budgets
 at native bandwidth on the same videos and reuses the fastest τ throughout the sweep.
 Each run saves a log per node and a metrics JSON under `result/<model>/<workload>/`.
 Add `--short-skew-sweep` to compare 50%, 80%, 90%, 96% and 98% short videos at a fixed pack capacity, with medium videos excluded.

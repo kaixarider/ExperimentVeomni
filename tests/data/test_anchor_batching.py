@@ -28,23 +28,25 @@ def test_anchor_rounds_keep_the_longest_sample_alone_and_balance_shorts():
 
 
 def test_capacity_baselines_distinguish_shortest_pack_from_tightest_fit():
-    lengths = [8, 7, 3]
-    for mode, expected in (("spfhp", [[3, 7], [8]]), ("bfd", [[3, 8], [7]])):
-        rounds, tail = capacity_rounds(lengths, 12, 2, 1, 42, mode)
+    lengths = [8, 8, 3, 3]
+    for mode, expected in (("spfhp", [[3, 8], [3, 8]]), ("bfd", [[3, 3], [8, 8]])):
+        rounds, tail = capacity_rounds(lengths, 16, 2, 1, 42, mode, [0] * len(lengths))
         assert not tail
         assert sorted(sorted(lengths[i] for i in p) for p in rounds[0]) == expected
     # SPFHP opens a whole outstanding histogram bin at once, including repeated lengths.
-    rounds, _ = capacity_rounds([2] * 8, 8, 1, 1, 42, "spfhp")
+    rounds, _ = capacity_rounds([2] * 8, 8, 1, 1, 42, "spfhp", [0] * 8)
     assert len(rounds) == 8
 
 
 @pytest.mark.parametrize("mode", ["spfhp", "bfd"])
 def test_capacity_baselines_preserve_samples_and_sp_budget_when_aligning_dp(mode):
     lengths = [7, 5, 5, 3, 3, 1, 1, 1]
-    rounds, tail = capacity_rounds(lengths, 12, 3, 2, 42, mode)
+    rounds, tail = capacity_rounds(lengths, 12, 3, 2, 42, mode, [0] * len(lengths))
     assert sorted(tail + [i for row in rounds for pack in row for i in pack]) == list(range(len(lengths)))
     assert all(len(row) == 3 for row in rounds)
-    assert all(pack and sum((lengths[i] + 1) // 2 * 2 for i in pack) <= 12 for row in rounds for pack in row)
+    assert all(
+        pack and len(pack) * max((lengths[i] + 1) // 2 * 2 for i in pack) <= 12 for row in rounds for pack in row
+    )
     stats = packing_plan_stats([[[0], [1, 2, 3, 4]]], [8, 2, 2, 2, 2], 1, 8)
     assert stats["mean_token_fill"] == 1
     assert stats["mean_dp_max_over_mean_sum_l2"] == pytest.approx(1.6)
@@ -77,19 +79,38 @@ def test_makespan_covers_same_rows_across_packing_strategies():
     trainer = object.__new__(MemDualBenchmarkTrainer)
     bench = BenchmarkConfig(data_source="real", measure_makespan=True)
     args = SimpleNamespace(benchmark=bench, train=SimpleNamespace(seed=42))
-    trainer.base = SimpleNamespace(args=args, train_dataset=Subset(lengths, list(range(len(lengths)))))
+    shapes = [1, 2] * 5
+    rows = [
+        [{"latents": torch.empty(1, 1, n, 1, 1), "context": torch.empty(1, shape, 4)}]
+        for n, shape in zip(lengths, shapes, strict=True)
+    ]
+    trainer.base = SimpleNamespace(
+        args=args,
+        train_dataset=Subset(rows, list(range(len(rows)))),
+        model=SimpleNamespace(model_config=SimpleNamespace(patch_size=(1, 1, 1))),
+    )
     digests = set()
     for mode, target in (
         ("anchor", None),
         ("combined", None),
         ("spfhp", None),
+        ("bucketing", None),
+        ("kvf", 60),
         ("bfd", None),
         ("baseline", 60),
         ("baseline", None),
     ):
         bench.mode, bench.fixed_target_runtime = mode, target
-        rounds, tail = trainer._plan_packed_rounds(lengths, 3, 1, config)
+        rounds, tail = trainer._plan_packed_rounds(lengths, 3, 2, config)
         assert sorted(i for group in rounds for pack in group for i in pack) == list(range(9))
+        assert all(len(group) == 3 for group in rounds)
+        for group in rounds:
+            for pack in group:
+                assert len({shapes[i] for i in pack}) == 1
+                assert len(pack) * max((lengths[i] + 1) // 2 * 2 for i in pack) <= 14
+        batch = {}
+        trainer._configure_video_batch(batch)
+        assert batch == {"batch_videos": True}
         assert tail == [9]
         digests.add(trainer.workload_digest)
     assert len(digests) == 1

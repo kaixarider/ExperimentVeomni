@@ -20,13 +20,16 @@ def _check_kvf(rank, store, backend):
     try:
         group = dist.group.WORLD
         op = VeomniOp("attention", "ulysses_kvf", backend)
-        for batch, length, heads, head_dim, blocks, dtype in (
-            (2, 32, 4, 64, 1, torch.bfloat16),
-            (2, 29, 4, 64, 3, torch.bfloat16),
-            (1, 1, 4, 64, 4, torch.bfloat16),
-            (3, 17, 6, 7, 2, torch.float16),
-            (2, 31, 4, 97, 3, torch.bfloat16),
-            (1, 13, 2, 255, 3, torch.float16),
+        for batch, length, heads, head_dim, blocks, dtype, lengths in (
+            (2, 32, 4, 64, 1, torch.bfloat16, None),
+            (2, 29, 4, 64, 3, torch.bfloat16, None),
+            (1, 1, 4, 64, 4, torch.bfloat16, None),
+            (3, 17, 6, 7, 2, torch.float16, None),
+            (2, 31, 4, 97, 3, torch.bfloat16, None),
+            (1, 13, 2, 255, 3, torch.float16, None),
+            # Mixed rows exercise the first-block local/remote merge and a shard with no valid keys.
+            (2, 29, 4, 64, 3, torch.bfloat16, (25, 29)),
+            (3, 17, 6, 7, 2, torch.float16, (2, 13, 17)),
         ):
             shard_size = (length + 1) // 2
             start = rank * shard_size
@@ -51,10 +54,17 @@ def _check_kvf(rank, store, backend):
                 key_wait=start_ulysses_exchange(key, group),
                 value_wait=start_ulysses_exchange(value, group),
                 length=length,
+                lengths=lengths,
                 blocks=blocks,
                 group=group,
             )
-            expected = F.scaled_dot_product_attention(*(x.transpose(1, 2).float() for x in reference)).transpose(1, 2)
+            mask = None
+            if lengths is not None:
+                mask = torch.arange(length, device=device) < torch.tensor(lengths, device=device)[:, None]
+                mask = mask[:, None, None, :]
+            expected = F.scaled_dot_product_attention(
+                *(x.transpose(1, 2).float() for x in reference), attn_mask=mask
+            ).transpose(1, 2)
             expected.backward(doutput.float())
             output.backward(local_grad)
             stop = min(start + shard_size, length)

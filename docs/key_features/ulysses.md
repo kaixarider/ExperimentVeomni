@@ -542,16 +542,17 @@ The flag takes precedence. The SSH launcher sends the same value to the
 peer. For manual launches, pass the same size on both nodes.
 Set node-specific NVSHMEM network variables on each host.
 
-For synthetic and metadata runs, the benchmark reserves the symmetric
-payload before warmup using the longest single video in the input, including
-Ulysses and head-dimension padding. Per rank the buffer size is eight times
-the largest rank-local Q block in bytes, plus 64 bytes for signals. Each
-independent video inside a pack uses the same slots. `--benchmark.kvf_query_blocks`
+For planned workloads the benchmark reserves the symmetric payload before
+warmup using the largest Q block across all planned dense microbatches,
+including batch size, Ulysses alignment and head-dimension padding. For
+fixed-size synthetic and metadata runs it uses the configured microbatch
+size and the longest input. Per rank the buffer size is eight times the largest
+rank-local Q block in bytes, plus 64 bytes for signals. `--benchmark.kvf_query_blocks`
 can reduce the required block size. For very long metadata inputs, set a
 `--metadata-max-seconds` that fits the device budget. Leave headroom for
 NVSHMEM runtime overhead and ordinary training allocations.
 
-The launcher runs the six modes in sequence with Async Ulysses as
+The launcher runs the seven modes in sequence with Async Ulysses as
 the reference. With two eight-GPU nodes it sets Ulysses 8 and DP 2,
 placing four GPUs from each node in each Ulysses group. Both nodes need
 the same checkout, training YAML, data paths and Python environment.
@@ -573,7 +574,7 @@ Use `--benchmark.fixed_target_runtime` there for a fixed-runtime packing
 reference. Run `bash scripts/profile/run_memdual.sh --help` for the full
 launcher options.
 
-To smoke-test all six modes on four local NVIDIA GPUs with generated
+To smoke-test all seven modes on four local NVIDIA GPUs with generated
 latents and text embeddings and randomly initialized Wan weights, run
 
 ```bash
@@ -714,15 +715,17 @@ for the baseline. The metadata KVF-only comparison also uses one video
 per microbatch for both KVF and its Async Ulysses baseline.
 For mixed-length workloads, `bucketing`, `spfhp`, `bfd` and Fixed Target use the same
 Async Ulysses attention backend as `anchor`. The end-to-end `combined` mode
-adds KVF to Anchor Batching. All packers use the same per-video SP-rounded
-token costs and limit. Videos retain their own attention boundaries.
-The two capacity-only baselines plan offline over the available videos.
-Their token limit constrains the length-dependent activation footprint.
-Within each video, attention work grows quadratically with length. For
-example, one 8K video and four 2K videos occupy the same token budget,
-but the 8K video contributes four times as much attention work under the
-ΣL² model. Neither packing rule accounts for this difference when assigning
-work to DP replicas.
+adds KVF to Anchor Batching. Every strategy executes native dense video rows.
+A microbatch shares one spatial grid and conditioning shape. Its token cost is
+the number of videos times the SP-rounded length of its longest video. All
+planners enforce this padded cost against the same capacity. Each video keeps
+its own attention and loss boundaries. Mixed-length KVF exchanges batched rows
+and supplies only valid keys to FlashAttention. The JSON field
+`video_execution: dense_rows` identifies measurements made with this layout.
+
+SPFHP and BFD retain their offline ordering and pack-selection rules, with
+dense shape and capacity constraints applied when extending a pack. Neither
+scheduler uses predicted attention work when assigning packs to DP replicas.
 
 - **Compute-Aware Bucketing** (`bucketing`) forms dense video batches at a
   common spatial grid and text shape. The default bucket spans eight temporal
@@ -752,7 +755,8 @@ work to DP replicas.
 
 To fill a final DP round the capacity-only baselines split multi-video packs when needed. The completed packs are shuffled with the training seed,
 then consecutive packs are assigned to DP replicas. The packing-plan JSON
-reports videos covered and omitted, mean SP-rounded token fill, and mean
+reports videos covered and omitted, mean SP-rounded token fill, total dense padded tokens,
+largest dense microbatch, token budget, and mean
 over rounds of `max_rank(ΣL²) / mean_rank(ΣL²)` for unpadded video lengths.
 The last quantity estimates attention work imbalance. Wall-clock step time
 and videos/s are measured separately.

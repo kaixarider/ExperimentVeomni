@@ -8,7 +8,6 @@ import random
 import socket
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from itertools import repeat
 from pathlib import Path
 from statistics import mean
 from time import perf_counter
@@ -21,6 +20,7 @@ from torch.utils.data import Dataset, Subset
 from scripts.profile.memdual_packing import align_packs, bucket_rounds, capacity_rounds, packing_plan_stats
 from scripts.profile.run_memdual_matrix import REFERENCE_GPU
 from veomni.arguments import parse_args
+from veomni.data.diffusion.anchor_batching import plan_anchor_rounds
 from veomni.distributed.parallel_state import use_parallel_state
 from veomni.distributed.sequence_parallel.ulysses import observe_ulysses_waits
 from veomni.ops.kernels.attention.kvf_nvshmem import (
@@ -247,7 +247,7 @@ class SyntheticWanRuntime(DiTModelRuntime):
         self.condition_model = SyntheticWanCondition(config)
 
 
-def _fixed_target_rounds(lengths, config, target, dp_size, sp_size):
+def _fixed_target_rounds(lengths, config, target, dp_size, sp_size, geometries):
     """Greedily fill DP packs under one fixed runtime target and a memory limit."""
     costs = [(length + sp_size - 1) // sp_size * sp_size for length in lengths]
     if any(type(length) is not int or length <= 0 for length in lengths) or any(
@@ -266,18 +266,18 @@ def _fixed_target_rounds(lengths, config, target, dp_size, sp_size):
             for rank in range(dp_size):
                 first, *remaining = remaining
                 pack = [first]
-                tokens, runtime = costs[first], runtimes[first]
+                runtime = runtimes[first]
                 # An over-target individual sample runs as a singleton.
                 reserve = dp_size - rank - 1
                 skipped = []
                 for pos, index in enumerate(remaining):
                     if (
                         len(remaining) - pos + len(skipped) > reserve
-                        and tokens + costs[index] <= config.max_pack_tokens
+                        and geometries[first] == geometries[index]
+                        and (len(pack) + 1) * costs[first] <= config.max_pack_tokens
                         and runtime + runtimes[index] <= target
                     ):
                         pack.append(index)
-                        tokens += costs[index]
                         runtime += runtimes[index]
                     else:
                         skipped.append(index)
@@ -361,40 +361,53 @@ class MemDualBenchmarkTrainer(DiTTrainer):
             # complete DP rounds before any strategy can reorder the inputs.
             count -= count % dp_size
         selected = lengths[:count]
+        dataset = self.base.train_dataset
+        _, ph, pw = self.base.model.model_config.patch_size
+        if bench.mode in ("baseline", "kvf") and bench.fixed_target_runtime is None:
+            # Each video already has its own microbatch. Avoid loading all real latents for shape metadata.
+            geometries = [()] * count
+        elif bench.data_source == "real":
+            geometries = []
+            for i in range(count):
+                (row,) = dataset[i]
+                h, w = row["latents"].shape[-2:]
+                geometries.append((h // ph, w // pw, *row["context"].shape[1:]))
+        else:
+            geometries = [(dataset.height // ph, dataset.width // pw)] * count
+        widths = [(length + sp_size - 1) // sp_size * sp_size for length in selected]
+        if any(width > config.max_pack_tokens for width in widths):
+            raise ValueError("An individual video exceeds the SP-rounded dense token budget.")
         if bench.mode == "bucketing":
-            dataset = self.base.train_dataset
-            _, ph, pw = self.base.model.model_config.patch_size
-            if bench.data_source == "real":
-
-                def geometry(i):
-                    (row,) = dataset[i]
-                    h, w = row["latents"].shape[-2:]
-                    return (h // ph, w // pw, *row["context"].shape[1:])
-
-                geometries = map(geometry, range(count))
-            else:
-                geometries = repeat((dataset.height // ph, dataset.width // pw), count)
             rounds, tail, self.bucket_plan = bucket_rounds(
                 selected, geometries, bench.bucket_width, config, dp_size, sp_size, args.train.seed
             )
         elif bench.mode in ("spfhp", "bfd"):
             rounds, tail = capacity_rounds(
-                selected, config.max_pack_tokens, dp_size, sp_size, args.train.seed, bench.mode
+                selected, config.max_pack_tokens, dp_size, sp_size, args.train.seed, bench.mode, geometries
             )
         elif bench.mode in ("anchor", "combined"):
-            rounds, tail = super()._plan_packed_rounds(selected, dp_size, sp_size, config)
+            rounds, tail = plan_anchor_rounds(selected, dp_size, sp_size, config, dense_shapes=geometries)
         elif bench.fixed_target_runtime is not None:
-            rounds, tail = _fixed_target_rounds(selected, config, bench.fixed_target_runtime, dp_size, sp_size)
+            rounds, tail = _fixed_target_rounds(
+                selected, config, bench.fixed_target_runtime, dp_size, sp_size, geometries
+            )
         else:
-            rounds = [[[i] for i in range(start, start + dp_size)] for start in range(0, count, dp_size)]
-            tail = []
-        if not bench.measure_makespan:
-            return rounds, tail
-        if tail:
+            rounds = [
+                [[i] for i in range(start, start + dp_size)] for start in range(0, count - count % dp_size, dp_size)
+            ]
+            tail = list(range(count - count % dp_size, count))
+        if bench.measure_makespan and tail:
             packs = [pack for group in rounds for pack in group] + [[i] for i in tail]
             if align_packs(packs, dp_size):
                 raise RuntimeError("Could not complete the final DP round on the common workload.")
             rounds = [packs[i : i + dp_size] for i in range(0, len(packs), dp_size)]
+        for group in rounds:
+            for pack in group:
+                tokens = len(pack) * max(widths[i] for i in pack)
+                if tokens > config.max_pack_tokens or any(geometries[i] != geometries[pack[0]] for i in pack):
+                    raise RuntimeError(f"{bench.mode} produced an incompatible dense microbatch: {pack}.")
+        if not bench.measure_makespan:
+            return rounds, tail
         if sorted(i for group in rounds for pack in group for i in pack) != list(range(count)):
             raise RuntimeError("The makespan plan must cover each selected row exactly once.")
         # Row order, seed and geometry identify generated videos across independently launched modes.
@@ -408,10 +421,7 @@ class MemDualBenchmarkTrainer(DiTTrainer):
         return rounds, list(range(count, len(lengths)))
 
     def _configure_video_batch(self, micro_batch):
-        if self.base.args.benchmark.mode == "bucketing":
-            micro_batch["batch_videos"] = True
-        else:
-            super()._configure_video_batch(micro_batch)
+        micro_batch["batch_videos"] = True
 
     def on_step_begin(self, micro_batches=None):
         """Count each offline sample once across its Ulysses group."""
@@ -468,26 +478,42 @@ def _kvf_backend(model_args):
 
 
 def _reserve_benchmark_kvf(trainer, bench):
-    """Keep heap allocation outside the timed synthetic and metadata workloads."""
+    """Reserve the largest dense query block before any measured step."""
     args = trainer.base.args.model
-    if _kvf_backend(args) != "nvshmem" or bench.data_source == "real":
+    if _kvf_backend(args) != "nvshmem":
         return
-    if bench.data_source == "metadata":
-        frames = max(json.loads(Path(bench.metadata_path).read_text())["latent_frames"])
+    config = trainer.base.model.model_config
+    parallel = trainer.base.model.parallel_state
+
+    def required_bytes(batch, tokens):
+        return kvf_block_bytes(
+            batch,
+            math.ceil(tokens / parallel.ulysses_size),
+            config.num_attention_heads,
+            config.attention_head_dim,
+            args.model_config["kvf_query_blocks"],
+        )
+
+    if trainer.base.args.data.anchor_batching is not None:
+        size = [None]
+        if dist.get_rank() == 0:
+            size[0] = max(
+                required_bytes(len(pack), max(trainer.anchor_lengths[i] for i in pack))
+                for group in trainer.anchor_sampler.rounds
+                for pack in group
+            )
+        dist.broadcast_object_list(size, src=0)
+        block_bytes = size[0]
+    elif bench.data_source != "real":
+        if bench.data_source == "metadata":
+            frames = max(json.loads(Path(bench.metadata_path).read_text())["latent_frames"])
+        else:
+            frames = max(int(entry.split(":")[0]) for entry in bench.synthetic.frame_counts)
+        pt, ph, pw = config.patch_size
+        tokens = (frames // pt) * (bench.synthetic.latent_height // ph) * (bench.synthetic.latent_width // pw)
+        block_bytes = required_bytes(trainer.base.args.train.micro_batch_size, tokens)
     else:
-        frames = max(int(entry.split(":")[0]) for entry in bench.synthetic.frame_counts)
-    runtime = trainer.base.model
-    config = runtime.model_config
-    parallel = runtime.parallel_state
-    pt, ph, pw = config.patch_size
-    tokens = (frames // pt) * (bench.synthetic.latent_height // ph) * (bench.synthetic.latent_width // pw)
-    block_bytes = kvf_block_bytes(
-        1,
-        math.ceil(tokens / parallel.ulysses_size),
-        config.num_attention_heads,
-        config.attention_head_dim,
-        args.model_config["kvf_query_blocks"],
-    )
+        return
     prepare_nvshmem_kvf(parallel.ulysses_group, torch.device("cuda", torch.cuda.current_device()), block_bytes)
 
 
@@ -540,6 +566,7 @@ def run_benchmark(trainer, bench):
     uses_anchor = bench.mode in ("anchor", "combined")
     result = {
         "mode": bench.mode,
+        "video_execution": "dense_rows",
         "reference_gpu": REFERENCE_GPU,
         "data_source": bench.data_source,
         "model_config_path": getattr(trainer.base.args.model, "config_path", None),

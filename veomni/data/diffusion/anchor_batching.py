@@ -32,7 +32,17 @@ class AnchorBatchingConfig:
             raise ValueError("Set three finite, nonnegative runtime coefficients [quadratic, linear, constant].")
 
 
-def _long_round(remaining, dp_size, costs, runtimes, budget):
+def _can_append(pack, index, tokens, costs, budget, dense_shapes):
+    if dense_shapes is None:
+        return tokens + costs[index] <= budget
+    # Candidates arrive longest first. The first row sets the padded width.
+    if not pack:
+        return costs[index] <= budget
+    first = pack[0]
+    return dense_shapes[first] == dense_shapes[index] and (len(pack) + 1) * costs[first] <= budget
+
+
+def _long_round(remaining, dp_size, costs, runtimes, budget, dense_shapes):
     anchor, *remaining = remaining
     packs = [[anchor]]
     for rank in range(1, dp_size):
@@ -44,7 +54,7 @@ def _long_round(remaining, dp_size, costs, runtimes, budget):
         for position, index in enumerate(remaining):
             if (
                 len(remaining) - position + len(skipped) > reserve
-                and tokens + costs[index] <= budget
+                and _can_append(pack, index, tokens, costs, budget, dense_shapes)
                 and runtime + runtimes[index] <= runtimes[anchor]
             ):
                 pack.append(index)
@@ -57,7 +67,7 @@ def _long_round(remaining, dp_size, costs, runtimes, budget):
     return packs, remaining
 
 
-def _short_round(remaining, dp_size, costs, budget):
+def _short_round(remaining, dp_size, costs, budget, dense_shapes):
     packs = [[index] for index in remaining[:dp_size]]
     tokens = [costs[pack[0]] for pack in packs]
     destinations = cycle([*range(dp_size - 1, -1, -1), *range(dp_size)])
@@ -65,7 +75,7 @@ def _short_round(remaining, dp_size, costs, budget):
     for index in remaining[dp_size:]:
         for _ in range(2 * dp_size):
             rank = next(destinations)
-            if tokens[rank] + costs[index] <= budget:
+            if _can_append(packs[rank], index, tokens[rank], costs, budget, dense_shapes):
                 packs[rank].append(index)
                 tokens[rank] += costs[index]
                 break
@@ -74,7 +84,7 @@ def _short_round(remaining, dp_size, costs, budget):
     return packs, skipped
 
 
-def plan_anchor_rounds(lengths, dp_size, sp_size, config):
+def plan_anchor_rounds(lengths, dp_size, sp_size, config, *, dense_shapes=None):
     """Return synchronized DP packs and the unscheduled final indices."""
     if dp_size < 1 or sp_size < 1 or config.window_size < dp_size:
         raise ValueError("Anchor Batching requires a planning window at least as large as the DP group.")
@@ -92,9 +102,11 @@ def plan_anchor_rounds(lengths, dp_size, sp_size, config):
         remaining.sort(key=lengths.__getitem__, reverse=True)
         while len(remaining) >= dp_size:
             if lengths[remaining[0]] >= config.long_boundary:
-                packs, remaining = _long_round(remaining, dp_size, costs, runtimes, config.max_pack_tokens)
+                packs, remaining = _long_round(
+                    remaining, dp_size, costs, runtimes, config.max_pack_tokens, dense_shapes
+                )
             else:
-                packs, remaining = _short_round(remaining, dp_size, costs, config.max_pack_tokens)
+                packs, remaining = _short_round(remaining, dp_size, costs, config.max_pack_tokens, dense_shapes)
             rounds.append(packs)
     return rounds, remaining
 
