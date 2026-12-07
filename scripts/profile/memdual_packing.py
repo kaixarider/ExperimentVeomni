@@ -100,9 +100,12 @@ def bucket_rounds(lengths, geometries, width, config, dp_size, sp_size, seed):
     """Form homogeneous dense batches and assign shuffled whole microbatches to DP."""
     if width < 1 or not lengths:
         raise ValueError("Bucketing requires a positive frame interval and a nonempty cohort.")
-    a, b, c = config.runtime_coefficients
+    a, b, _ = config.runtime_coefficients
     longest = max(lengths)
-    reference = (a * longest + b) * longest + c
+    # Per-step intercept cancels across homogeneous microbatches; compare marginal per-video work.
+    reference = (a * longest + b) * longest
+    if reference <= 0:
+        reference = float(longest)
     buckets = defaultdict(list)
     for i, (length, geometry) in enumerate(zip(lengths, geometries, strict=True)):
         height, spatial_width, *_ = geometry  # post-patch spatial dimensions
@@ -118,7 +121,9 @@ def bucket_rounds(lengths, geometries, width, config, dp_size, sp_size, seed):
         padded = math.ceil(size / sp_size) * sp_size
         if padded > config.max_pack_tokens:
             raise ValueError("A video exceeds the SP-rounded memory budget.")
-        runtime = (a * size + b) * size + c
+        runtime = (a * size + b) * size
+        if runtime <= 0:
+            runtime = float(size)
         batch_size = max(1, min(config.max_pack_tokens // padded, math.floor(reference / runtime)))
         for i in rows:
             limits[i] = batch_size
@@ -153,25 +158,29 @@ def oracle_runtime_lower_bound(lengths, dp_size, sp_size, budget, runtime_coeffi
         return 0.0
     a, b, c = runtime_coefficients
     items = []
+    min_packs_from_memory = 0.0
     for length in lengths:
         padded = (length + sp_size - 1) // sp_size * sp_size
-        runtime = (a * length + b) * length + c
-        items.append((padded, runtime))
+        var_runtime = (a * length + b) * length
+        items.append((padded, var_runtime))
+        min_packs_from_memory += padded / max(1, budget)
 
-    total_work = sum(r for _, r in items)
-    lb_volume = total_work / dp_size
+    min_rounds = max(1, math.ceil(math.ceil(min_packs_from_memory - 1e-12) / dp_size))
+    total_var_work = sum(r for _, r in items)
+    lb_volume = min_rounds * c + total_var_work / dp_size
 
     # Items with 2 * padded > budget cannot share a dense microbatch with any other item.
     mandatory_singletons = sorted((r for m, r in items if 2 * m > budget), reverse=True)
     if not mandatory_singletons:
         return lb_volume
 
-    lb_singletons_only = sum(mandatory_singletons[0::dp_size])
+    singleton_rounds = math.ceil(len(mandatory_singletons) / dp_size)
+    lb_singletons_only = singleton_rounds * c + sum(mandatory_singletons[0::dp_size])
     if dp_size != 2:
         return max(lb_volume, lb_singletons_only)
 
     # For DP=2, any non-mandatory pack P with longest item j satisfies |P| <= floor(budget / m_j),
-    # so its runtime cannot exceed max_{2*m <= budget} floor(budget / m) * r.
+    # so its variable runtime cannot exceed max_{2*m <= budget} floor(budget / m) * r.
     packable = [(m, r) for m, r in items if 2 * m <= budget]
     multi_cap = max(((budget // max(1, m)) * r for m, r in packable), default=0.0)
     count = len(mandatory_singletons)
@@ -183,7 +192,7 @@ def oracle_runtime_lower_bound(lengths, dp_size, sp_size, budget, runtime_coeffi
             pair_gap = mandatory_singletons[idx - 2] - mandatory_singletons[idx - 1]
             best = min(best, dp_bubble[idx - 2] + pair_gap)
         dp_bubble[idx] = best
-    lb_dp2_matching = 0.5 * (total_work + dp_bubble[count])
+    lb_dp2_matching = max(min_rounds, singleton_rounds) * c + 0.5 * (total_var_work + dp_bubble[count])
     return max(lb_volume, lb_singletons_only, lb_dp2_matching)
 
 
@@ -200,11 +209,12 @@ def packing_plan_stats(rounds, lengths, sp_size, budget, runtime_coefficients=(1
             sizes = [lengths[i] for i in pack]
             scheduled_lengths.extend(sizes)
             tokens += sum((length + sp_size - 1) // sp_size * sp_size for length in sizes)
-            padded = len(pack) * ((max(sizes) + sp_size - 1) // sp_size * sp_size)
+            max_size = max(sizes)
+            padded = len(pack) * ((max_size + sp_size - 1) // sp_size * sp_size)
             padded_tokens += padded
             max_padded_tokens = max(max_padded_tokens, padded)
             work.append(sum(length * length for length in sizes))
-            calibrated_work.append(sum((a * length + b) * length + c for length in sizes))
+            calibrated_work.append(c + a * max_size * sum(sizes) + b * len(sizes) * max_size)
             videos += len(pack)
             packs += 1
         imbalances.append(max(work) * len(work) / sum(work))

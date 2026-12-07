@@ -933,39 +933,40 @@ def compute_physical_fixed_targets(
     )
     a, b, c = calibration[1] if calibration is not None else [1.0, 0.0, 0.0]
 
-    def runtime_of(tokens: int) -> float:
-        return (a * tokens + b) * tokens + c
+    def var_runtime_of(tokens: int) -> float:
+        return (a * tokens + b) * tokens
 
-    # Low regime: runtime ceiling of a pure-short pack (~3.5 s clip) hitting the memory wall S_max.
+    # Low regime: runtime ceiling of a pure-short pack (~3.5 s clip) hitting the memory wall S_max,
+    # with per-step intercept c charged once per microbatch.
     short_frames = max(2 if model.kind == "ti2v" else 1, latent_frames(model, round(3.5 * VIDEO_FPS)))
     short_tokens = min((short_frames // pt) * spatial_tokens, max(1, budget // 2))
     short_padded = math.ceil(short_tokens / ulysses_size) * ulysses_size
     max_short_batch = max(1, budget // max(1, short_padded))
-    tau_low = max_short_batch * runtime_of(short_tokens)
-    tau_max = runtime_of(reference_length)
+    var_low = max_short_batch * var_runtime_of(short_tokens)
+    var_max = var_runtime_of(reference_length)
 
     sample_counts = [
         ((int(fc.split(":")[0]) // pt) * spatial_tokens, int(fc.split(":")[1]))
         for fc in synthetic["frame_counts"]
     ]
     total_samples = sum(cnt for _, cnt in sample_counts)
-    mean_sample_runtime = sum(runtime_of(tok) * cnt for tok, cnt in sample_counts) / max(1, total_samples)
+    mean_sample_var = sum(var_runtime_of(tok) * cnt for tok, cnt in sample_counts) / max(1, total_samples)
 
-    tau_mid_low = max(tau_low * 1.25, mean_sample_runtime, 0.25 * tau_max)
-    if tau_max > tau_low * 1.5:
-        tau_mid_low = min(tau_mid_low, 0.45 * tau_max)
-    tau_mid_high = max(tau_mid_low * 1.25, 0.55 * tau_max)
-    if tau_max > tau_mid_low * 1.3:
-        tau_mid_high = min(tau_mid_high, 0.80 * tau_max)
-    tau_high = max(tau_mid_high * 1.15, tau_max)
+    var_mid_low = max(var_low * 1.25, mean_sample_var, 0.25 * var_max)
+    if var_max > var_low * 1.5:
+        var_mid_low = min(var_mid_low, 0.45 * var_max)
+    var_mid_high = max(var_mid_low * 1.25, 0.55 * var_max)
+    if var_max > var_mid_low * 1.3:
+        var_mid_high = min(var_mid_high, 0.80 * var_max)
+    var_high = max(var_mid_high * 1.15, var_max)
 
     flops_per_l2 = 12 * model.num_layers * model.hidden_size
     l2_per_ms = H800_SXM_DENSE_BF16_FLOPS_PER_SECOND * ulysses_size / (1000 * flops_per_l2)
     regimes = (
-        ("low_mem_wall", tau_low),
-        ("mid_25pct", tau_mid_low),
-        ("mid_55pct", tau_mid_high),
-        ("high_max_seq", tau_high),
+        ("low_mem_wall", c + var_low),
+        ("mid_25pct", c + var_mid_low),
+        ("mid_55pct", c + var_mid_high),
+        ("high_max_seq", c + var_high),
     )
     return [(label, float(val), max(1, round(val / l2_per_ms))) for label, val in regimes]
 

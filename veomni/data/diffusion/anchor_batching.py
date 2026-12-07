@@ -42,26 +42,44 @@ def _can_append(pack, index, tokens, costs, budget, dense_shapes):
     return dense_shapes[first] == dense_shapes[index] and (len(pack) + 1) * costs[first] <= budget
 
 
-def _long_round(remaining, dp_size, costs, runtimes, budget, dense_shapes):
+def _dense_variable_cost(lengths, pack, a, b, dense_shapes):
+    if not pack:
+        return 0.0
+    if dense_shapes is None:
+        return sum((a * lengths[i] + b) * lengths[i] for i in pack)
+    first_len = lengths[pack[0]]
+    return a * first_len * sum(lengths[i] for i in pack) + b * len(pack) * first_len
+
+
+def _long_round(remaining, dp_size, lengths, costs, config, dense_shapes):
+    a, b, _ = config.runtime_coefficients
+    budget = config.max_pack_tokens
+    boundary = config.long_boundary
     anchor, *remaining = remaining
+    anchor_var_cost = _dense_variable_cost(lengths, [anchor], a, b, dense_shapes)
     packs = [[anchor]]
     for rank in range(1, dp_size):
+        if remaining and lengths[remaining[0]] >= boundary:
+            # Property 2 (No-Pollution Dominance): self-sufficient anchors are isolated on every DP rank.
+            peer_anchor, *remaining = remaining
+            packs.append([peer_anchor])
+            continue
         pack = []
         tokens = 0
-        runtime = 0.0
         skipped = []
         reserve = dp_size - rank - 1
         for position, index in enumerate(remaining):
-            if (
-                len(remaining) - position + len(skipped) > reserve
-                and _can_append(pack, index, tokens, costs, budget, dense_shapes)
-                and runtime + runtimes[index] <= runtimes[anchor]
+            if len(remaining) - position + len(skipped) > reserve and _can_append(
+                pack, index, tokens, costs, budget, dense_shapes
             ):
-                pack.append(index)
-                tokens += costs[index]
-                runtime += runtimes[index]
-            else:
-                skipped.append(index)
+                candidate = [*pack, index]
+                if _dense_variable_cost(lengths, candidate, a, b, dense_shapes) <= anchor_var_cost:
+                    pack = candidate
+                    tokens += costs[index]
+                    continue
+            skipped.append(index)
+        if not pack and skipped:
+            pack = [skipped.pop(0)]
         packs.append(pack)
         remaining = skipped
     return packs, remaining
@@ -93,8 +111,6 @@ def plan_anchor_rounds(lengths, dp_size, sp_size, config, *, dense_shapes=None):
     costs = [(length + sp_size - 1) // sp_size * sp_size for length in lengths]
     if any(cost > config.max_pack_tokens for cost in costs):
         raise ValueError("An individual SP-padded sample exceeds anchor_batching.max_pack_tokens.")
-    a, b, c = config.runtime_coefficients
-    runtimes = [(a * length + b) * length + c for length in lengths]
     rounds = []
     remaining = []
     for start in range(0, len(lengths), config.window_size):
@@ -102,9 +118,7 @@ def plan_anchor_rounds(lengths, dp_size, sp_size, config, *, dense_shapes=None):
         remaining.sort(key=lengths.__getitem__, reverse=True)
         while len(remaining) >= dp_size:
             if lengths[remaining[0]] >= config.long_boundary:
-                packs, remaining = _long_round(
-                    remaining, dp_size, costs, runtimes, config.max_pack_tokens, dense_shapes
-                )
+                packs, remaining = _long_round(remaining, dp_size, lengths, costs, config, dense_shapes)
             else:
                 packs, remaining = _short_round(remaining, dp_size, costs, config.max_pack_tokens, dense_shapes)
             rounds.append(packs)

@@ -251,44 +251,43 @@ class SyntheticWanRuntime(DiTModelRuntime):
         self.condition_model = SyntheticWanCondition(config)
 
 
-def _fixed_target_rounds(lengths, config, target, dp_size, sp_size, geometries):
-    """Greedily fill DP packs under one fixed runtime target and a memory limit."""
+def _fixed_target_rounds(lengths, config, target, dp_size, sp_size, geometries, seed=42):
+    """Greedily form microbatches under one fixed runtime target and dispatch shuffled packs across DP."""
     costs = [(length + sp_size - 1) // sp_size * sp_size for length in lengths]
     if any(type(length) is not int or length <= 0 for length in lengths) or any(
         cost > config.max_pack_tokens for cost in costs
     ):
         raise ValueError("Each sample must have a positive integer length and fit the SP-padded token budget.")
     a, b, c = config.runtime_coefficients
-    runtimes = [(a * length + b) * length + c for length in lengths]
-    rounds = []
+    # Per-step intercept c is paid once per microbatch; marginal per-sample cost is a*L^2 + b*L.
+    var_runtimes = [(a * length + b) * length for length in lengths]
+    var_target = max(0.0, target - c)
+    packs = []
     remaining = []
     for start in range(0, len(lengths), config.window_size):
         remaining.extend(range(start, min(len(lengths), start + config.window_size)))
         remaining.sort(key=lengths.__getitem__, reverse=True)
-        while len(remaining) >= dp_size:
-            packs = []
-            for rank in range(dp_size):
-                first, *remaining = remaining
-                pack = [first]
-                runtime = runtimes[first]
-                # An over-target individual sample runs as a singleton.
-                reserve = dp_size - rank - 1
-                skipped = []
-                for pos, index in enumerate(remaining):
-                    if (
-                        len(remaining) - pos + len(skipped) > reserve
-                        and geometries[first] == geometries[index]
-                        and (len(pack) + 1) * costs[first] <= config.max_pack_tokens
-                        and runtime + runtimes[index] <= target
-                    ):
-                        pack.append(index)
-                        runtime += runtimes[index]
-                    else:
-                        skipped.append(index)
-                packs.append(pack)
-                remaining = skipped
-            rounds.append(packs)
-    return rounds, remaining
+        while remaining:
+            first, *remaining = remaining
+            pack = [first]
+            runtime = var_runtimes[first]
+            # An over-target individual sample runs as a singleton.
+            skipped = []
+            for index in remaining:
+                if (
+                    geometries[first] == geometries[index]
+                    and (len(pack) + 1) * costs[first] <= config.max_pack_tokens
+                    and runtime + var_runtimes[index] <= var_target
+                ):
+                    pack.append(index)
+                    runtime += var_runtimes[index]
+                else:
+                    skipped.append(index)
+            packs.append(pack)
+            remaining = skipped
+    dropped = align_packs(packs, dp_size)
+    random.Random(seed).shuffle(packs)
+    return [packs[i : i + dp_size] for i in range(0, len(packs), dp_size)], dropped
 
 
 class MemDualBenchmarkTrainer(DiTTrainer):
@@ -396,7 +395,7 @@ class MemDualBenchmarkTrainer(DiTTrainer):
             rounds, tail = plan_anchor_rounds(selected, dp_size, sp_size, config, dense_shapes=geometries)
         elif bench.fixed_target_runtime is not None:
             rounds, tail = _fixed_target_rounds(
-                selected, config, bench.fixed_target_runtime, dp_size, sp_size, geometries
+                selected, config, bench.fixed_target_runtime, dp_size, sp_size, geometries, args.train.seed
             )
         else:
             rounds = [
