@@ -1,56 +1,91 @@
-"""Calibrate and run the conditional NVLink and InfiniBand MemDual appendix."""
+"""Calibrate and run the user-space InfiniBand MemDual bandwidth sweep."""
 
 import csv
 import json
 import math
+import os
 import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 from uuid import uuid4
 
 
-def ib_ports():
+LIBRARIES = ("nccl", "nvshmem")
+CASES = ("p2p_32MiB", "alltoall_32MiB", "p2p_64MiB", "alltoall_64MiB")
+RAIL_TOLERANCE = 0.10
+CONTENTION_TOLERANCE = 0.15
+CONTENTION_BASE_PORT = 18515
+MAX_GBPS_PER_STREAM = 150
+
+
+@dataclass(frozen=True)
+class IBLevel:
+    """One user-space InfiniBand operating point (rail count + optional CPU RDMA contention)."""
+
+    label: str
+    rails: str
+    contend_gbps: int = 0
+    restricted: bool = True
+
+    @property
+    def tolerance(self) -> float:
+        return CONTENTION_TOLERANCE if self.contend_gbps > 0 else RAIL_TOLERANCE
+
+
+def _parse_rate_gbps(port_dir: Path) -> float:
+    rate_file = port_dir / "rate"
+    if rate_file.is_file():
+        match = re.search(r"(\d+(?:\.\d+)?)\s*Gb/sec", rate_file.read_text(), re.I)
+        if match:
+            return float(match.group(1))
+    return 200.0
+
+
+def ib_port_inventory() -> list[dict]:
     ports = []
     for port in sorted(Path("/sys/class/infiniband").glob("*/ports/*")):
-        if (port / "link_layer").read_text().strip() == "InfiniBand" and (port / "state").read_text().startswith("4:"):
-            ports.append(f"{port.parents[1].name}:{port.name}")
+        try:
+            layer = (port / "link_layer").read_text().strip()
+            state = (port / "state").read_text().strip()
+        except OSError:
+            continue
+        if layer == "InfiniBand" and state.startswith("4:"):
+            ports.append(
+                {
+                    "name": f"{port.parents[1].name}:{port.name}",
+                    "rate_gbps": _parse_rate_gbps(port),
+                }
+            )
     return ports
 
 
-def smi(*args):
-    if shutil.which("nvidia-smi"):
-        result = subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, timeout=20)
-        if result.returncode == 0:
-            return result.stdout
-    return None
+def ib_ports() -> list[str]:
+    return [entry["name"] for entry in ib_port_inventory()]
 
 
-def nvlink_mode():
-    match = re.search(r"bandwidth mode:\s*(FULL|3QUARTER|HALF|MIN|OFF)\b", smi("nvlink", "-gBwMode") or "", re.I)
-    return match[1].upper() if match else None
+def find_ib_write_bw() -> str | None:
+    extra_path = f"{os.environ.get('PATH', '')}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/mellanox/perftest/bin"
+    return shutil.which("ib_write_bw", path=extra_path)
 
 
-def idle_mode():
-    if smi("--query-compute-apps=pid", "--format=csv,noheader") in ("", "\n"):
-        return nvlink_mode()
-    return None
-
-
-def probe(gpus):
-    # A system-wide mode applies to every GPU. Only use idle, fully NVLink-connected nodes.
-    topology = re.sub(r"\x1b\[[0-9;]*m", "", smi("topo", "-m") or "")
-    rows = [line.split() for line in topology.splitlines() if re.match(r"^GPU\d+\s", line)]
-    nvlink = len(rows) >= gpus and all(
-        cell == "X" or re.fullmatch(r"NV\d+", cell) for row in rows for cell in row[1 : 1 + len(rows)]
-    )
-    return {"nvlink_mode": idle_mode() if nvlink else None, "ib_ports": ib_ports()}
+def probe() -> dict:
+    inventory = ib_port_inventory()
+    contender = find_ib_write_bw()
+    return {
+        "ib_ports": [entry["name"] for entry in inventory],
+        "ib_rates_gbps": [entry["rate_gbps"] for entry in inventory],
+        "ib_write_bw": bool(contender),
+        "ib_write_bw_bin": contender,
+    }
 
 
 def host_command(peer, *args):
@@ -60,71 +95,213 @@ def host_command(peer, *args):
     return subprocess.check_output(command, text=True, timeout=40).strip()
 
 
-def discover(nodes, peer, gpus):
-    hosts = [None, peer] if peer else [None]
-    if nodes == 2 and not peer:
-        print("SKIP bandwidth appendix: two-node sweeps require --peer to coordinate controls on both hosts.")
+def build_ib_levels(inventory: list[dict], contention_gbps: list[int] | None = None) -> list[IBLevel]:
+    """Plan user-space IB levels from active rail counts and optional CPU RDMA contention."""
+    rails = min(len(host["ib_ports"]) for host in inventory)
+    if rails < 1:
+        return []
+    has_contender = all(host.get("ib_write_bw", False) for host in inventory)
+    first_rate = min(host["ib_rates_gbps"][0] for host in inventory if host.get("ib_rates_gbps"))
+
+    if contention_gbps:
+        if not has_contender:
+            return []
+        levels = [IBLevel("1-rail", "1", 0, restricted=False)]
+        for rate in sorted({int(v) for v in contention_gbps if int(v) > 0}):
+            levels.append(IBLevel(f"1-rail-contend-{rate}Gbps", "1", rate, restricted=True))
+        return levels
+
+    if rails >= 3:
+        half = (rails + 1) // 2
+        return [
+            IBLevel("all", "all", 0, restricted=False),
+            IBLevel(f"{half}-rails", str(half), 0, restricted=True),
+            IBLevel("1-rail", "1", 0, restricted=True),
+        ]
+
+    if rails == 2:
+        levels = [IBLevel("all", "all", 0, restricted=False), IBLevel("1-rail", "1", 0, restricted=True)]
+        if has_contender:
+            mid = max(10, round(0.50 * first_rate))
+            levels.append(IBLevel(f"1-rail-contend-{mid}Gbps", "1", mid, restricted=True))
+        return levels
+
+    # Single active IB NIC per node: step down available bandwidth via user-space CPU RDMA contention.
+    if not has_contender:
+        return []
+    r1 = max(10, round(0.35 * first_rate))
+    r2 = max(r1 + 10, round(0.65 * first_rate))
+    return [
+        IBLevel("unthrottled", "1", 0, restricted=False),
+        IBLevel(f"contend-{r1}Gbps", "1", r1, restricted=True),
+        IBLevel(f"contend-{r2}Gbps", "1", r2, restricted=True),
+    ]
+
+
+def discover(nodes, peer, gpus=8, *, master_addr=None, contention_gbps=None):
+    del gpus  # Intra-node NVLink throttling is disabled; only cross-node IB is used.
+    if nodes != 2 or not peer:
+        print("SKIP bandwidth appendix: IB bandwidth sweeps require a two-node launch with --peer.")
+        return {}
+    if not master_addr:
+        print("SKIP bandwidth appendix: IB bandwidth sweeps require --master-addr.")
         return {}
     try:
-        inventory = [probe(gpus)]
-        if peer:
-            inventory.append(json.loads(host_command(peer, "probe", str(gpus))))
+        inventory = [probe(), json.loads(host_command(peer, "probe"))]
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         print(f"SKIP bandwidth appendix: host capability query failed ({exc}).")
         return {}
-    fabrics = {}
-    if all(host["nvlink_mode"] == "FULL" for host in inventory):
-        fabrics["nvlink"] = (hosts, ["FULL", "3QUARTER", "HALF"])
-    else:
-        print("SKIP NVLink: need idle NVLink-connected nodes with a readable FULL bandwidth mode.")
+
     rails = min(len(host["ib_ports"]) for host in inventory)
-    if nodes == 2 and rails >= 2:
-        fabrics["ib"] = (hosts, list(dict.fromkeys(["all", (rails + 1) // 2, 1])))
-    else:
-        print("SKIP IB: need two nodes with at least two active InfiniBand ports each.")
-    return fabrics
+    if rails < 1:
+        print("SKIP IB: need two nodes with at least one active InfiniBand port each.")
+        return {}
+    levels = build_ib_levels(inventory, contention_gbps=contention_gbps)
+    if len(levels) < 2:
+        print(
+            "SKIP IB: single active InfiniBand port requires user-space ib_write_bw (perftest) "
+            "installed on both nodes for CPU-side RDMA bypass contention."
+        )
+        return {}
+    return {"ib": ({"peer": peer, "master_addr": master_addr, "inventory": inventory}, levels)}
 
 
-def set_nvlink(peer, mode):
-    return host_command(peer, "set", mode) == mode
+def _is_tcp_port_listening(port: int) -> bool:
+    """Passively inspect /proc/net/tcp* so we never consume ib_write_bw's single handshake accept."""
+    hex_port = f"{port:04X}"
+    for proc_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+        path = Path(proc_file)
+        if not path.is_file():
+            continue
+        for line in path.read_text().splitlines()[1:]:
+            fields = line.split()
+            if len(fields) >= 4 and fields[1].endswith(f":{hex_port}") and fields[3] == "0A":
+                return True
+    return False
 
 
-def restore_nvlink(peer):
-    if not set_nvlink(peer, "FULL"):
-        raise RuntimeError(f"Could not restore FULL NVLink mode on {peer or 'localhost'}.")
+def _stop_process(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.wait(timeout=3)
+
+
+def _kill_remote_contender(peer: str, tcp_port: int) -> None:
+    pattern = f"ib_write_bw.*-p {tcp_port}\\b"
+    subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", peer, f"pkill -f {shlex.quote(pattern)} || true"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
 
 
 @contextmanager
-def level_options(link, hosts, level):
-    if link == "ib":
-        yield ["--ib-rails", str(level)]
+def level_options(link: str, context: dict, level: IBLevel):
+    if link != "ib":
+        raise ValueError(f"Unsupported bandwidth sweep link {link!r}; only 'ib' is supported.")
+    if level.contend_gbps <= 0:
+        yield ["--ib-rails", level.rails]
         return
+
+    peer = context["peer"]
+    master_addr = context["master_addr"]
+    local_bin = context["inventory"][0].get("ib_write_bw_bin") or find_ib_write_bw() or "ib_write_bw"
+    peer_bin = context["inventory"][1].get("ib_write_bw_bin") or "ib_write_bw"
+    local_hca, local_ib_port = context["inventory"][0]["ib_ports"][0].split(":")
+    peer_hca, peer_ib_port = context["inventory"][1]["ib_ports"][0].split(":")
+    streams = max(1, math.ceil(level.contend_gbps / MAX_GBPS_PER_STREAM))
+    per_stream = max(1, round(level.contend_gbps / streams))
+
     with ExitStack() as cleanup:
-        for host in hosts:
-            if host_command(host, "mode") != "FULL":
-                print(f"SKIP NVLink {level}: initial FULL mode is unavailable on {host or 'localhost'}.")
+        processes = []
+        for idx in range(streams):
+            tcp_port = CONTENTION_BASE_PORT + idx
+            _kill_remote_contender(peer, tcp_port)
+            common_flags = [
+                "-p",
+                str(tcp_port),
+                "-q",
+                "1",
+                "-b",
+                "-s",
+                "65536",
+                "--run_infinitely",
+                f"--rate_limit={per_stream}",
+                "--rate_limit_type=SW",
+            ]
+            server_cmd = [local_bin, "-d", local_hca, "-i", local_ib_port, *common_flags]
+            server = subprocess.Popen(
+                server_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            cleanup.callback(_stop_process, server)
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if server.poll() is not None or _is_tcp_port_listening(tcp_port):
+                    break
+                time.sleep(0.05)
+            if server.poll() is not None or not _is_tcp_port_listening(tcp_port):
+                err = (server.stderr.read() if server.stderr else "").strip()
+                print(f"SKIP IB {level.label}: local ib_write_bw failed to listen ({err or 'timeout'}).")
                 yield None
                 return
-            if level != "FULL":
-                # Register before the mutation so a failed readback also triggers recovery.
-                cleanup.callback(restore_nvlink, host)
-                if not set_nvlink(host, level):
-                    print(f"SKIP NVLink {level}: driver did not apply the mode on {host or 'localhost'}.")
-                    yield None
-                    return
-        yield []
+
+            remote_inner = shlex.join([peer_bin, master_addr, "-d", peer_hca, "-i", peer_ib_port, *common_flags])
+            client_cmd = ["ssh", "-o", "BatchMode=yes", "--", peer, remote_inner]
+            cleanup.callback(_kill_remote_contender, peer, tcp_port)
+            client = subprocess.Popen(
+                client_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            cleanup.callback(_stop_process, client)
+            processes.append((server, client))
+
+        # Let bidirectional Host-DRAM RDMA writes reach steady state before calibrating.
+        time.sleep(1.0)
+        for server, client in processes:
+            if server.poll() is not None or client.poll() is not None:
+                s_err = (server.stderr.read() if server.stderr and server.poll() is not None else "").strip()
+                c_err = (client.stderr.read() if client.stderr and client.poll() is not None else "").strip()
+                print(f"SKIP IB {level.label}: ib_write_bw contender exited ({s_err or c_err or 'terminated'}).")
+                yield None
+                return
+
+        yield ["--ib-rails", level.rails]
 
 
 def save_curves(root, rows):
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
     with (root / "curves.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+    try:
+        import matplotlib
+    except ImportError:
+        print(f"Saved {root / 'curves.csv'}; skipping PNG plots because matplotlib is not installed.", flush=True)
+        return
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
     workloads = defaultdict(lambda: defaultdict(list))
     for row in rows:
         case, _, budget = row["workload"].partition("/fixed_target/")
@@ -154,20 +331,15 @@ def save_curves(root, rows):
                 spread = ([c - min(v) for c, v in zip(centers, values)], [max(v) - c for c, v in zip(centers, values)])
                 ax.errorbar(rates, centers, yerr=spread, fmt="o-", capsize=3, label=label)
         for ax, (_, unit) in zip(axes, metrics):
-            ax.set(xlabel=f"NCCL {link} All-to-All (GB/s per GPU)", ylabel=unit)
+            ax.set(xlabel=f"NCCL {link.upper()} All-to-All (GB/s per GPU)", ylabel=unit)
         axes[1].legend(fontsize="small")
         fig.suptitle(case)
         fig.savefig(root / f"{link}-{case.replace('/', '-')}.png", dpi=160)
         plt.close(fig)
 
 
-LIBRARIES = ("nccl", "nvshmem")
-CASES = ("p2p_32MiB", "alltoall_32MiB", "p2p_64MiB", "alltoall_64MiB")
-TOLERANCE = 0.10
-
-
-def check_bandwidth(measurements, *, restricted, previous=None, same_level=None):
-    """Return a specific rejection reason, or an empty string for a valid point."""
+def check_bandwidth(measurements, *, restricted, tolerance=RAIL_TOLERANCE, previous=None, same_level=None):
+    """Return a specific rejection reason, or an empty string for a valid IB operating point."""
     for case in CASES:
         rates = []
         for library in LIBRARIES:
@@ -175,7 +347,7 @@ def check_bandwidth(measurements, *, restricted, previous=None, same_level=None)
             if len(samples) != 5 or not all(math.isfinite(v) and v > 0 for v in samples):
                 return f"{library} {case}: invalid trial data"
             rate = median(samples)
-            if max(abs(v / rate - 1) for v in samples) > TOLERANCE:
+            if max(abs(v / rate - 1) for v in samples) > tolerance:
                 return f"{library} {case}: unstable trials"
             if previous is not None:
                 faster = sorted(previous[case][library]["trials_Gbit_s"])
@@ -183,40 +355,38 @@ def check_bandwidth(measurements, *, restricted, previous=None, same_level=None)
                     return f"{library} {case}: no distinct bandwidth drop"
             if same_level is not None:
                 prior = same_level[case][library]["median_Gbit_s"]
-                if max(rate, prior) > (1 + TOLERANCE) * min(rate, prior):
+                if max(rate, prior) > (1 + tolerance) * min(rate, prior):
                     return f"{library} {case}: bandwidth drifted since the initial calibration"
             if restricted and case.endswith("_64MiB"):
                 smaller = measurements[case.replace("64MiB", "32MiB")][library]["median_Gbit_s"]
-                if max(rate, smaller) > (1 + TOLERANCE) * min(rate, smaller):
+                if max(rate, smaller) > (1 + tolerance) * min(rate, smaller):
                     return f"{library} {case}: 32 and 64 MiB have not reached a common plateau"
             rates.append(rate)
-        if restricted and max(rates) > (1 + TOLERANCE) * min(rates):
-            return f"{case}: NCCL and NVSHMEM medians differ by more than 10%"
+        if restricted and max(rates) > (1 + tolerance) * min(rates):
+            return f"{case}: NCCL and NVSHMEM medians differ by more than {round(100 * tolerance)}%"
     return ""
 
 
-def record_setting(root, link, level, cp, dp, stage, reason, measurements, artifact):
+def record_setting(root, link, level: IBLevel, cp, dp, stage, reason, measurements, artifact):
     settings = root / "experiment-settings.md"
     with settings.open("a") as stream:
         if stream.tell() == 0:
             stream.write(
-                "# Effective bandwidth before and after throttling\n\n"
-                "Decimal Gbit/s of outgoing fabric payload per GPU. Each cell gives the median of five "
+                "# Effective InfiniBand bandwidth before and after user-space throttling\n\n"
+                "Decimal Gbit/s of outgoing cross-node IB payload per GPU. Each cell gives the median of five "
                 "trials of ten exchanges, after two warmups. Raw samples, placement, HCA filters and "
                 "software versions are in the linked JSON. Native NVSHMEM collectives run with NCCL "
-                "delegation disabled. Each trial must be within 10% of its median. Restricted points "
-                "require matching library medians (larger/smaller ≤ 1.10) for both patterns and sizes, "
-                "a 32–64 MiB plateau within the same tolerance for each pattern, "
-                "and a >5% drop with disjoint middle-three trials in both libraries. Reapplied settings "
-                "are checked again immediately before training.\n"
+                "delegation disabled. Multi-rail hosts step down active HCA ports via NCCL_IB_HCA and "
+                "NVSHMEM_HCA_LIST; single-rail hosts inject symmetric bidirectional CPU-DRAM RDMA writes "
+                "(ib_write_bw --rate_limit_type=SW) on the shared HCA without touching GPU SMs or HBM.\n"
             )
-        condition = "unthrottled reference" if level in ("FULL", "all") else "restricted"
-        stream.write(f"\n## {link} {level}, {condition}, CP {cp}, DP {dp}, {stage}\n\n")
+        condition = "unthrottled reference" if not level.restricted else f"restricted (rails={level.rails}, contend={level.contend_gbps}Gbps)"
+        stream.write(f"\n## {link} {level.label}, {condition}, CP {cp}, DP {dp}, {stage}\n\n")
         if reason:
             status = f"SKIP — {reason}"
         else:
-            status = "REFERENCE (native bandwidth)" if condition == "unthrottled reference" else "PASS"
-        print(f"{link} {level} CP{cp}/DP{dp} {stage}: {status}", flush=True)
+            status = "REFERENCE (native bandwidth)" if not level.restricted else "PASS"
+        print(f"{link} {level.label} CP{cp}/DP{dp} {stage}: {status}", flush=True)
         stream.write(status + "\n")
         if measurements:
             stream.write(
@@ -232,20 +402,26 @@ def record_setting(root, link, level, cp, dp, stage, reason, measurements, artif
 
 
 def validate_setting(
-    args, case, root, stage, link, level, options, launch, *, restricted, previous=None, same_level=None
+    args, case, root, stage, link, level: IBLevel, options, launch, *, restricted, previous=None, same_level=None
 ):
     config, _, cp, dp = case
-    probe_dir = root / link / str(level) / stage / f"calibration-cp{cp}-dp{dp}"
+    probe_dir = root / link / level.label / stage / f"calibration-cp{cp}-dp{dp}"
     logs = probe_dir / config.parent.relative_to(args.out_dir)
     measurements, artifact = None, None
     if options is None:
-        reason = "hardware setting unavailable"
+        reason = "IB contention or rail setting unavailable"
     else:
         try:
             launch(args, [(config, ("baseline",), cp, dp)], probe_dir, [*options, "--calibrate-link", link])
             artifact = logs / "calibration.json"
             measurements = json.loads(artifact.read_text())["measurements"]
-            reason = check_bandwidth(measurements, restricted=restricted, previous=previous, same_level=same_level)
+            reason = check_bandwidth(
+                measurements,
+                restricted=restricted,
+                tolerance=level.tolerance,
+                previous=previous,
+                same_level=same_level,
+            )
         except subprocess.CalledProcessError as exc:
             reason = f"microbenchmark failed (exit {exc.returncode})"
             log = logs / "calibration.node0.log"
@@ -264,8 +440,7 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
     if not fabrics:
         return
     root = args.out_dir.parent if args.bandwidth_only else new_run_directory(args.out_dir)
-    print(f"Bandwidth calibration and runs: {root}", flush=True)
-    # Each distinct rank placement gets its own calibration, including the extra CP runs.
+    print(f"IB bandwidth calibration and runs: {root}", flush=True)
     placements = defaultdict(list)
     for config in configs:
         placements[config[2:]].append(config)
@@ -277,13 +452,12 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
 
     previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        for link, (hosts, levels) in fabrics.items():
+        for link, (context, levels) in fabrics.items():
             for (cp, dp), cases in placements.items():
-                # Establish a native reference before attempting any hardware mutation on this placement.
                 reference = levels[0]
                 initial, faster = {}, {}
                 for level in levels:
-                    with level_options(link, hosts, level) as options:
+                    with level_options(link, context, level) as options:
                         prior = next(reversed(initial.values()), None)
                         point = validate_setting(
                             args,
@@ -304,8 +478,6 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                 if len(initial) < 2:
                     continue
 
-                # All link controls have been restored after preflight. For a standalone
-                # appendix, tune once at native bandwidth only after a fabric qualifies.
                 if select_cases is not None:
                     if (cp, dp) not in selected:
                         selected[cp, dp] = select_cases(args, cases)
@@ -313,8 +485,8 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                 for repeat in range(1, args.bandwidth_repeats + 1):
                     for level in initial if repeat % 2 else reversed(initial):
                         stage = f"repeat-{repeat}"
-                        directory = root / link / str(level) / stage
-                        with level_options(link, hosts, level) as options:
+                        directory = root / link / level.label / stage
+                        with level_options(link, context, level) as options:
                             point = validate_setting(
                                 args,
                                 cases[0],
@@ -341,7 +513,9 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                                     dict(
                                         link=link,
                                         repeat=repeat,
-                                        level=level,
+                                        level=level.label,
+                                        rails=level.rails,
+                                        contend_gbps=level.contend_gbps,
                                         effective_GBps=point["alltoall_64MiB"]["nccl"]["median_Gbit_s"] / 8,
                                         **{
                                             f"{lib}_{op}_Gbit_s": point[f"{op}_64MiB"][lib]["median_Gbit_s"]
@@ -370,7 +544,7 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                                 )
         if rows:
             save_curves(root, rows)
-            print(f"Bandwidth curves: {root}")
+            print(f"IB bandwidth curves: {root}")
     finally:
         signal.signal(signal.SIGTERM, previous)
 
@@ -378,19 +552,12 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
 if __name__ == "__main__":
     action, *values = sys.argv[1:]
     if action == "probe":
-        print(json.dumps(probe(int(values[0]))))
-    elif action == "verify-nvlink":
-        if probe(int(values[0]))["nvlink_mode"] not in ("FULL", "3QUARTER", "HALF"):
-            sys.exit("NVLink calibration requires an active NVLink fabric and a verified bandwidth mode.")
+        print(json.dumps(probe()))
     elif action == "ports":
         ports = ib_ports()
         count = len(ports) if values[0] == "all" else int(values[0])
         if not 1 <= count <= len(ports):
             sys.exit(f"Cannot select {count} active InfiniBand ports from {ports}")
         print(",".join(ports[:count]))
-    elif action == "mode":
-        print(idle_mode())
-    elif action == "set":
-        if nvlink_mode() != values[0]:
-            smi("nvlink", "-sBwMode", values[0])
-        print(nvlink_mode())
+    else:
+        sys.exit(f"Unknown memdual_bandwidth action: {action!r}")

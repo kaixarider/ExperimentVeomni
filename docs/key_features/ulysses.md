@@ -615,25 +615,21 @@ three video datasets. It runs the following workloads for each model.
 
 #### Bandwidth sensitivity appendix
 
-The matrix checks each fabric after the original runs. To run only the
-appendix, add `--bandwidth-only` to the same matrix command. A one-node
-NVLink run uses `--nodes 1`. A two-node sweep uses `--peer` from node 0
-to coordinate settings and restore them on both hosts.
+The matrix checks cross-node InfiniBand after the original runs. To run only the
+appendix, add `--bandwidth-only` to the same two-node matrix command with `--peer`
+from node 0 to coordinate settings and clean up processes on both hosts. Intra-node
+NVLink remains at native speed throughout, requiring no privileged `nvidia-smi` controls.
 
-- **NVLink** uses idle, fully NVLink-connected nodes that start in
-  `FULL` mode. On dedicated nodes with driver permission, the launcher
-  sets and reads back `3QUARTER` and `HALF` using `nvidia-smi nvlink`.
-  These modes affect the whole node. The launcher restores and verifies
-  `FULL` after each restricted block, including on benchmark errors.
-  See the [NVIDIA SMI NVLink commands](https://docs.nvidia.com/deploy/nvidia-smi/index.html).
-- **InfiniBand** uses two nodes with at least two active IB ports each.
-  The unthrottled reference uses all active ports on each node.
-  The restricted points use half the smaller port count (rounded up) and one port, taking
-  sorted HCA:port names locally. Each point uses NCCL's built-in IB
-  transport and the NVSHMEM IBRC transport with matching HCA filters.
-  Changing the number of ports changes aggregate available bandwidth
-  and can also change GPU-to-NIC locality. Port selections are recorded
-  per host. See the [NCCL](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-ib-hca)
+- **Multi-rail InfiniBand (`>= 2` active ports per node)** uses all active ports
+  for the unthrottled reference, then steps down active `HCA:port` counts in user
+  space (`NCCL_IB_HCA` and `NVSHMEM_HCA_LIST` with NVSHMEM IBRC). Two-rail hosts
+  also append a software-contended single-rail point when `ib_write_bw` is installed.
+- **Single-rail InfiniBand (`1` active port per node)** runs the unthrottled reference
+  on that port, then injects symmetric bidirectional CPU-DRAM RDMA writes across the
+  two hosts (`ib_write_bw -b --run_infinitely --rate_limit_type=SW`) on the shared HCA
+  port (~35% and ~65% of link rate by default, or `--ib-contention-gbps`). Because
+  contention originates from host memory, GPU SMs and HBM bandwidth remain untouched.
+  See the [NCCL](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-ib-hca)
   and [NVSHMEM](https://docs.nvidia.com/nvshmem/api/latest/gen/env.html) environment references.
 
 For each CP/DP placement, the first microbenchmark runs at full bandwidth,
@@ -645,25 +641,22 @@ its native All-to-All with NCCL delegation disabled. Each implementation
 receives the same rank list, payload, and traffic pattern. Received data is
 checked before timing. See the [NVSHMEM environment reference](https://docs.nvidia.com/nvshmem/api/latest/gen/env.html).
 
-On NVLink, all GPUs on each node concurrently send to their next local peer
-for P2P and exchange among all local peers for All-to-All. On IB, P2P pairs
-each rank with its counterpart on the other node, and All-to-All uses the
+On IB, P2P pairs each rank with its counterpart on the other node, and All-to-All uses the
 cross-node CP groups. The numerator counts outgoing bytes crossing the fabric
-per GPU. For IB All-to-All this is half the payload, and for intra-node
-All-to-All it excludes the self-copy. Elapsed time is the maximum over ranks.
+per GPU (half the All-to-All payload for equal two-node CP groups). Elapsed time is the maximum over ranks.
 Measurements use 32 and 64 MiB per rank (rounded down to equal partitions),
 two warmup trials and five measured trials of ten exchanges each.
 
-The following criteria apply before training at a restricted level.
+The following criteria apply before training at a restricted level (`10%` tolerance for rail steps, `15%` under active software contention).
 
-- For each library, operation, and size, all five trials must fall within 10%
+- For each library, operation, and size, all five trials must fall within the tolerance
   of their median. Both libraries must show a median drop greater than 5%
   from the preceding accepted level, with disjoint middle-three trials.
 - For each operation and size, the larger of the two library medians divided
-  by the smaller must be at most 1.10. For each library and operation, the
+  by the smaller must be within `1 + tolerance`. For each library and operation, the
   32 and 64 MiB medians must also agree within that ratio to support a
   bandwidth plateau at the tested sizes.
-- Reapplying a level requires fresh measurements within a factor of 1.10 of
+- Reapplying a level requires fresh measurements within `1 + tolerance` of
   its preflight medians. A failed check skips training for that block. The
   unthrottled reference records each library's native performance separately.
 
@@ -719,9 +712,8 @@ adds KVF to Anchor Batching. Every strategy executes native dense video rows.
 A microbatch shares one spatial grid and conditioning shape. Its token cost is
 the number of videos times the SP-rounded length of its longest video. All
 planners enforce this padded cost against the same capacity. Each video keeps
-its own attention and loss boundaries. Mixed-length KVF exchanges batched rows
-and supplies only valid keys to FlashAttention. The JSON field
-`video_execution: dense_rows` identifies measurements made with this layout.
+its own attention and loss boundaries. Mixed-length KVF and all non-KVF Ulysses modes (`baseline`, `anchor`, `bucketing`, `spfhp`, `bfd`, and Fixed Target) execute the same ATen FlashAttention kernel (`aten._scaled_dot_product_flash_attention` for uniform batches and key-compacted varlen `aten._flash_attention_forward` for unequal-length batches), avoiding fallback to `EFFICIENT_ATTENTION`. The JSON fields
+`video_execution: dense_rows` and `attention_kernel: aten_flash_attention` identify measurements made with this layout.
 
 SPFHP and BFD retain their offline ordering and pack-selection rules, with
 dense shape and capacity constraints applied when extending a pack. Neither
@@ -863,8 +855,14 @@ fixed-length and trace-derived runs.
   Result JSON saves each workload's realized latent-frame histogram.
 
 By default the pack token budget is the longest sequence rounded up
-for SP, and the long boundary is half the longest sequence. For
-metadata and trace-derived workloads, fixed-target packing sums each
+for SP. Unless `--long-boundary` or `--skip-boundary-profile` is passed,
+`run_memdual_matrix.py` runs `scripts/profile/profile_anchor_boundary.py`
+once per model at native bandwidth (`result/<model>/anchor_profile/`) to
+probe `bs=1` and `bs=2` step runtimes across `--boundary-candidates`
+pairable lengths, selecting the smallest length where
+`T(bs=2) / [2 * T(bs=1)] >= 1 - tolerance` (default `0.10`) as
+`long_boundary` and fitting nonnegative quadratic `runtime_coefficients`.
+For metadata and trace-derived workloads, fixed-target packing sums each
 sample's unpadded token length squared. Each workload sweeps 50,000,
 100,000, 150,000, and 200,000 ms of estimated compute time. The
 launcher converts each budget to an L² target using the CP group's

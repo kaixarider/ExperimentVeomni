@@ -7,8 +7,11 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
+from tests.models.tiny_configs import tiny_wan_t2v_config
 from veomni.distributed.sequence_parallel.ulysses import start_ulysses_exchange
+from veomni.models import get_model_class
 from veomni.ops import VeomniOp
+from veomni.ops.kernels.attention.kvf import dense_flash_attention
 from veomni.ops.kernels.attention.kvf_nvshmem import close_nvshmem_kvf
 from veomni.utils.import_utils import is_package_available
 
@@ -93,3 +96,68 @@ def test_kvf_output_and_qkv_gradient_parity(tmp_path, backend):
     if torch.cuda.device_count() < 2 or any(torch.cuda.get_device_capability(rank)[0] < 8 for rank in range(2)):
         pytest.skip("Requires 2 visible NVIDIA SM80+ GPUs.")
     mp.spawn(_check_kvf, args=((tmp_path / backend).as_uri(), backend), nprocs=2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability(0)[0] < 8,
+    reason="ATen FlashAttention requires an NVIDIA SM80+ GPU",
+)
+def test_dense_flash_attention_parity_and_kernel_dispatch():
+    device = torch.device("cuda", 0)
+    for batch, width, heads, head_dim, dtype, lengths in (
+        (2, 24, 4, 64, torch.bfloat16, None),
+        (3, 19, 4, 64, torch.bfloat16, (7, 13, 19)),
+        (2, 17, 4, 37, torch.float16, (9, 17)),
+    ):
+        torch.manual_seed(19)
+        ref = [torch.randn(batch, width, heads, head_dim, device=device, dtype=dtype, requires_grad=True) for _ in range(3)]
+        inp = [x.detach().clone().requires_grad_() for x in ref]
+        dout = torch.randn_like(ref[0])
+        actual = dense_flash_attention(*inp, lengths=lengths)
+        actual.backward(dout)
+
+        mask = None
+        if lengths is not None:
+            mask = (torch.arange(width, device=device) < torch.tensor(lengths, device=device)[:, None])[:, None, None, :]
+        expected = F.scaled_dot_product_attention(*(x.transpose(1, 2).float() for x in ref), attn_mask=mask).transpose(1, 2)
+        expected.backward(dout.float())
+
+        if lengths is None:
+            torch.testing.assert_close(actual.float(), expected, atol=0.012, rtol=0.025)
+        else:
+            for row, valid in enumerate(lengths):
+                torch.testing.assert_close(actual[row, :valid].float(), expected[row, :valid], atol=0.012, rtol=0.025)
+        for a, r in zip(inp, ref, strict=True):
+            if lengths is None:
+                torch.testing.assert_close(a.grad.float(), r.grad.float(), atol=0.025, rtol=0.04)
+            else:
+                for row, valid in enumerate(lengths):
+                    torch.testing.assert_close(a.grad[row, :valid].float(), r.grad[row, :valid].float(), atol=0.025, rtol=0.04)
+
+    config = tiny_wan_t2v_config(num_layers=1, attention_head_dim=32, kvf_query_blocks=0)
+    config._set_ops_implementation({"attn_implementation": "veomni_sdpa"})
+    model = get_model_class(config)(config).to(device, torch.bfloat16)
+    samples = [
+        (
+            torch.randn(1, 4, frames, 2, 4, device=device, dtype=torch.bfloat16),
+            torch.tensor([10], device=device),
+            torch.randn(1, 5, 32, device=device, dtype=torch.bfloat16),
+            torch.randn(1, 4, frames, 2, 4, device=device, dtype=torch.bfloat16),
+        )
+        for frames in (3, 1)
+    ]
+    hidden, steps, ctx, targets = map(list, zip(*samples, strict=True))
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        out = model(
+            latents=None,
+            hidden_states=hidden,
+            timestep=steps,
+            encoder_hidden_states=ctx,
+            training_target=targets,
+            batch_videos=True,
+        )
+        out.loss["mse_loss"].backward()
+    kernels = [event.key.lower() for event in prof.key_averages()]
+    assert any("flash_fwd_kernel" in name for name in kernels)
+    assert any("flash_bwd" in name for name in kernels)
+    assert not any("fmha_cutlass" in name for name in kernels)

@@ -584,6 +584,17 @@ def run_benchmark(trainer, bench):
         "fixed_target_runtime": bench.fixed_target_runtime if not uses_anchor else None,
         "fixed_target_runtime_ms": bench.fixed_target_runtime_ms if not uses_anchor else None,
         "attention": "kvf" if bench.mode in ("kvf", "combined") else bench.reference_attention,
+        "attention_kernel": "aten_flash_attention",
+        "long_boundary": (
+            trainer.base.args.data.anchor_batching.long_boundary
+            if trainer.base.args.data.anchor_batching is not None
+            else None
+        ),
+        "runtime_coefficients": (
+            list(trainer.base.args.data.anchor_batching.runtime_coefficients)
+            if trainer.base.args.data.anchor_batching is not None
+            else None
+        ),
         "kvf_query_blocks": trainer.base.args.model.model_config["kvf_query_blocks"],
         "kvf_backend": kvf_backend,
         "nvshmem_symmetric_size": os.environ.get("NVSHMEM_SYMMETRIC_SIZE") if kvf_backend == "nvshmem" else None,

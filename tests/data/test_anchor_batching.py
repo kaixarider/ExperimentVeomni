@@ -163,3 +163,92 @@ def test_anchor_loader_resumes_at_the_same_pack(num_workers):
     resumed = build()
     resumed.load_state_dict(state)
     assert list(resumed) == expected
+
+
+def test_boundary_profile_selection_and_quadratic_fit():
+    from scripts.profile.profile_anchor_boundary import (
+        candidate_latent_frames,
+        fit_nonnegative_quadratic,
+        select_long_boundary,
+    )
+
+    pairs, max_single = candidate_latent_frames(
+        min_latent_frames=4,
+        max_pack_tokens=64,
+        spatial_tokens=4,
+        patch_t=1,
+        sp_size=2,
+        num_candidates=4,
+    )
+    assert max_single == 16
+    assert pairs[0] == 4 and pairs[-1] == 8
+
+    lengths = [100, 200, 400, 800, 1600]
+    times_ms = [2.5e-4 * (x * x) + 0.05 * x + 12.0 for x in lengths]
+    raw_ms, norm_coeffs, r2 = fit_nonnegative_quadratic(lengths, times_ms)
+    assert r2 == pytest.approx(1.0, abs=1e-9)
+    assert raw_ms[0] == pytest.approx(2.5e-4, rel=1e-4)
+    assert norm_coeffs[0] == 1.0
+    assert norm_coeffs[1] == pytest.approx(0.05 / 2.5e-4, rel=1e-4)
+    assert norm_coeffs[2] == pytest.approx(12.0 / 2.5e-4, rel=1e-4)
+
+    points = [
+        {"tokens": 128, "ratio_bs2_over_2bs1": 0.62},
+        {"tokens": 256, "ratio_bs2_over_2bs1": 0.92},
+        {"tokens": 512, "ratio_bs2_over_2bs1": 0.98},
+    ]
+    boundary, reason, matched = select_long_boundary(points, max_pack_tokens=1024, tolerance=0.10)
+    assert (boundary, reason, matched) == (256, "compute_saturation", 0.92)
+
+    low_points = [{"tokens": 128, "ratio_bs2_over_2bs1": 0.55}, {"tokens": 256, "ratio_bs2_over_2bs1": 0.61}]
+    fallback, fb_reason, fb_matched = select_long_boundary(low_points, max_pack_tokens=1000, tolerance=0.10)
+    assert (fallback, fb_reason, fb_matched) == (500, "memory_pair_limit", None)
+
+
+def test_ib_bandwidth_level_planning_and_validation():
+    from scripts.profile.memdual_bandwidth import (
+        CONTENTION_TOLERANCE,
+        build_ib_levels,
+        check_bandwidth,
+        discover,
+    )
+
+    # Single-NIC 2-node cluster automatically builds 3 levels using software contention.
+    single_nic = [
+        {"ib_ports": ["mlx5_0:1"], "ib_rates_gbps": [400.0], "ib_write_bw": True},
+        {"ib_ports": ["mlx5_0:1"], "ib_rates_gbps": [400.0], "ib_write_bw": True},
+    ]
+    levels = build_ib_levels(single_nic)
+    assert [lvl.label for lvl in levels] == ["unthrottled", "contend-140Gbps", "contend-260Gbps"]
+    assert [lvl.contend_gbps for lvl in levels] == [0, 140, 260]
+    assert not levels[0].restricted and levels[1].restricted and levels[2].restricted
+
+    # Multi-NIC cluster uses pure HCA rail stepping without contention.
+    four_nic = [
+        {"ib_ports": [f"mlx5_{i}:1" for i in range(4)], "ib_rates_gbps": [400.0] * 4, "ib_write_bw": False},
+        {"ib_ports": [f"mlx5_{i}:1" for i in range(4)], "ib_rates_gbps": [400.0] * 4, "ib_write_bw": False},
+    ]
+    rail_levels = build_ib_levels(four_nic)
+    assert [(lvl.label, lvl.rails, lvl.contend_gbps) for lvl in rail_levels] == [
+        ("all", "all", 0),
+        ("2-rails", "2", 0),
+        ("1-rail", "1", 0),
+    ]
+
+    # Single-node runs skip IB cleanly without probing NVLink.
+    assert discover(1, None, 8) == {}
+
+    def sample_point(gbps):
+        trials = [gbps * f for f in (0.97, 0.99, 1.0, 1.01, 1.03)]
+        return {
+            case: {
+                lib: {"trials_Gbit_s": trials, "median_Gbit_s": gbps}
+                for lib in ("nccl", "nvshmem")
+            }
+            for case in ("p2p_32MiB", "alltoall_32MiB", "p2p_64MiB", "alltoall_64MiB")
+        }
+
+    ref = sample_point(180.0)
+    mid = sample_point(120.0)
+    assert check_bandwidth(ref, restricted=False) == ""
+    assert check_bandwidth(mid, restricted=True, tolerance=CONTENTION_TOLERANCE, previous=ref) == ""

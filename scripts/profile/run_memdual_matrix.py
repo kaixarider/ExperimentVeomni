@@ -94,6 +94,30 @@ def parse_args():
     parser.add_argument("--max-pack-tokens", type=int, help="Override the SP-padded token budget for each run.")
     parser.add_argument("--long-boundary", type=int, help="Override the token threshold for singleton anchors.")
     parser.add_argument(
+        "--skip-boundary-profile",
+        action="store_true",
+        help="Skip bs=1 vs bs=2 compute-saturation profiling and use ceil(reference_length / 2) for long_boundary.",
+    )
+    parser.add_argument(
+        "--boundary-candidates",
+        type=int,
+        default=8,
+        help="Number of pairable sequence-length candidates probed per model during boundary profiling (default: 8).",
+    )
+    parser.add_argument(
+        "--boundary-tolerance",
+        type=float,
+        default=0.10,
+        help="Relative saturation tolerance on 1 - T(bs=2)/(2*T(bs=1)) for long_boundary (default: 0.10).",
+    )
+    parser.add_argument(
+        "--ib-contention-gbps",
+        type=int,
+        nargs="+",
+        metavar="GBPS",
+        help="Explicit CPU-side ib_write_bw contention rates (Gbps) for single-rail InfiniBand sweeps.",
+    )
+    parser.add_argument(
         "--fixed-target-runtime",
         type=float,
         help="Use one packing target in L² units instead of the 50/100/150/200-second H800 sweep.",
@@ -189,6 +213,10 @@ def parse_args():
     args = parser.parse_args()
     if args.bandwidth_repeats < 1:
         parser.error("--bandwidth-repeats must be positive.")
+    if args.boundary_candidates < 1 or not (0.0 < args.boundary_tolerance < 0.5):
+        parser.error("--boundary-candidates must be positive and --boundary-tolerance must lie in (0, 0.5).")
+    if args.ib_contention_gbps is not None and any(rate <= 0 for rate in args.ib_contention_gbps):
+        parser.error("--ib-contention-gbps values must be positive integers.")
     if not args.bandwidth_only and not (args.t2v_model and args.ti2v_model and args.datasets):
         parser.error("Provide --t2v-model, --ti2v-model and --datasets.")
     if args.steps < 0 or args.warmup_steps < 0:
@@ -219,7 +247,7 @@ def parse_args():
     }
     packing_runs = 1 + len(ANCHOR_MODES) + len(FIXED_MODES) + len(ratios) * (2 + len(ANCHOR_MODES))
     fixed_runs = len(FIXED_MODES) * len(args.kvf_seconds)
-    runs = 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs
+    runs = 2 + 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs
     if not 0 <= args.node_rank < args.nodes or not 1 <= args.master_port <= 65536 - runs:
         parser.error(f"Invalid node rank or base port for {runs} consecutive rendezvous ports.")
     if args.gpus_per_node % 2 or args.gpus_per_node < (4 if args.nodes == 1 else 2):
@@ -450,6 +478,7 @@ def write_config(
     trace_ratio=None,
     fixed_target=None,
     fixed_target_ms=None,
+    calibration=None,
 ):
     directory = args.out_dir / model.kind / workload
     directory.mkdir(parents=True, exist_ok=True)
@@ -477,7 +506,17 @@ def write_config(
         if args.max_pack_tokens is not None
         else math.ceil(reference_length / ulysses_size) * ulysses_size
     )
-    boundary = args.long_boundary if args.long_boundary is not None else math.ceil(reference_length / 2)
+    runtime_coefficients = [1.0, 0.0, 0.0]
+    if calibration is not None:
+        profiled_boundary, runtime_coefficients = calibration
+    else:
+        profiled_boundary = None
+    if args.long_boundary is not None:
+        boundary = args.long_boundary
+    elif profiled_boundary is not None:
+        boundary = profiled_boundary
+    else:
+        boundary = math.ceil(reference_length / 2)
     if budget < padded_longest or boundary < 1:
         raise ValueError(
             f"{model.kind}/{workload} needs a pack budget ≥ {padded_longest} and positive packing settings."
@@ -524,6 +563,7 @@ def write_config(
                 "lengths_path": "",
                 "long_boundary": boundary,
                 "max_pack_tokens": budget,
+                "runtime_coefficients": runtime_coefficients,
             },
         },
         "train": {
@@ -541,7 +581,64 @@ def write_config(
     return config_path
 
 
-def packing_configs(args, model, workload, ulysses_size, *, metadata=None, trace_ratio=None):
+def profile_model_boundaries(args, models, ulysses_size):
+    """Run bs=1 vs bs=2 saturation profiling once per model to determine long_boundary and R(s)."""
+    if args.long_boundary is not None or args.skip_boundary_profile:
+        return {model.kind: None for model in models}
+
+    ceiling_seconds = max(args.trace_max_seconds, math.ceil(args.metadata_max_seconds))
+    calibrations = {}
+    probe_cases = []
+    for model in models:
+        cfg = write_config(args, model, "anchor_profile", ulysses_size, seconds=ceiling_seconds)
+        probe_cases.append((model, cfg))
+
+    if args.dry_run:
+        for model, _ in probe_cases:
+            print(
+                f"{model.kind}/anchor_profile: profile {args.boundary_candidates} candidate lengths "
+                f"(bs=1 vs bs=2, tolerance {args.boundary_tolerance:.2f}) at native bandwidth to calibrate "
+                "long_boundary and R(s)."
+            )
+            calibrations[model.kind] = None
+        return calibrations
+
+    base_port = args.master_port
+    for idx, (model, cfg) in enumerate(probe_cases):
+        args.master_port = base_port + idx
+        launch_configs(
+            args,
+            [(cfg, ("anchor",), ulysses_size, 2)],
+            args.out_dir,
+            (
+                "--profile-boundary",
+                "--",
+                "--profile.num_candidates",
+                str(args.boundary_candidates),
+                "--profile.tolerance",
+                str(args.boundary_tolerance),
+                "--profile.min_seconds",
+                "2",
+                "--profile.max_seconds",
+                str(ceiling_seconds),
+                "--profile.target_fps",
+                str(VIDEO_FPS),
+                "--profile.vae_temporal_factor",
+                str(model.vae_temporal_factor),
+                "--profile.warmup_steps",
+                str(min(args.warmup_steps, 2)),
+                "--profile.steps",
+                str(min(max(args.steps, 1), 5)),
+            ),
+        )
+        result_file = cfg.parent / f"anchor_profile.node{args.node_rank}.json"
+        metrics = json.loads(result_file.read_text())
+        calibrations[model.kind] = (int(metrics["long_boundary"]), list(metrics["runtime_coefficients"]))
+    args.master_port = base_port + len(probe_cases)
+    return calibrations
+
+
+def packing_configs(args, model, workload, ulysses_size, *, metadata=None, trace_ratio=None, calibration=None):
     if args.fixed_target_runtime is None:
         # QK^T and PV cost 4 * layers * hidden_size * L² in forward.
         # Estimate forward and backward as 3x forward at the CP group's dense peak.
@@ -560,9 +657,12 @@ def packing_configs(args, model, workload, ulysses_size, *, metadata=None, trace
             trace_ratio=trace_ratio,
             fixed_target=target,
             fixed_target_ms=target_ms,
+            calibration=calibration,
         )
         yield config, ("baseline",), ulysses_size, 2
-    config = write_config(args, model, workload, ulysses_size, metadata=metadata, trace_ratio=trace_ratio)
+    config = write_config(
+        args, model, workload, ulysses_size, metadata=metadata, trace_ratio=trace_ratio, calibration=calibration
+    )
     # Metadata also has a KVF-only comparison with fixed-size microbatches.
     modes = (*FIXED_MODES, *ANCHOR_MODES) if metadata is not None else ("baseline", *ANCHOR_MODES)
     yield config, modes, ulysses_size, 2
@@ -572,7 +672,13 @@ def main():
     args = parse_args()
     fabrics = None
     if args.bandwidth_only and not args.dry_run:
-        fabrics = discover(args.nodes, args.peer, args.gpus_per_node)
+        fabrics = discover(
+            args.nodes,
+            args.peer,
+            args.gpus_per_node,
+            master_addr=args.master_addr,
+            contention_gbps=args.ib_contention_gbps,
+        )
         if not fabrics:
             return
     if not (args.t2v_model and args.ti2v_model and args.datasets):
@@ -611,11 +717,17 @@ def main():
         target_fps=VIDEO_FPS,
         seed=DATA_SEED,
     )
+    calibrations = profile_model_boundaries(args, models, ulysses_size)
     configs = []
     for model in models:
-        configs.extend(packing_configs(args, model, "metadata", ulysses_size, metadata=(raw_frames, mix)))
+        calibration = calibrations[model.kind]
+        configs.extend(
+            packing_configs(args, model, "metadata", ulysses_size, metadata=(raw_frames, mix), calibration=calibration)
+        )
         for seconds in args.kvf_seconds:
-            fixed = write_config(args, model, f"synthetic_fixed/{seconds}s", ulysses_size, seconds=seconds)
+            fixed = write_config(
+                args, model, f"synthetic_fixed/{seconds}s", ulysses_size, seconds=seconds, calibration=calibration
+            )
             configs.append((fixed, FIXED_MODES, ulysses_size, 2))
         traces = [("synthetic_trace", args.trace_ratios)]
         if args.short_skew_sweep:
@@ -623,7 +735,16 @@ def main():
         for group, ratios in traces:
             for long, medium, short in ratios:
                 workload = f"{group}/L{long}_M{medium}_S{short}"
-                configs.extend(packing_configs(args, model, workload, ulysses_size, trace_ratio=(long, medium, short)))
+                configs.extend(
+                    packing_configs(
+                        args,
+                        model,
+                        workload,
+                        ulysses_size,
+                        trace_ratio=(long, medium, short),
+                        calibration=calibration,
+                    )
+                )
 
     for model in models:
         if model.kind not in args.extra_kvf_cp:
@@ -631,7 +752,9 @@ def main():
         cp_size = args.extra_kvf_cp[model.kind]
         for seconds in args.kvf_seconds:
             workload = f"synthetic_fixed_cp{cp_size}/{seconds}s"
-            fixed = write_config(args, model, workload, cp_size, dp_replicas=1, seconds=seconds)
+            fixed = write_config(
+                args, model, workload, cp_size, dp_replicas=1, seconds=seconds, calibration=calibrations[model.kind]
+            )
             configs.append((fixed, FIXED_MODES, cp_size, 1))
 
     if not args.bandwidth_only or args.dry_run:
@@ -650,11 +773,18 @@ def main():
             runs = sum(len(modes) for _, modes, _, _ in appendix)
             print(
                 f"Bandwidth appendix: {runs} runs per accepted point × {args.bandwidth_repeats} repetitions; "
-                "NVLink FULL/3QUARTER/HALF and IB all/half/one port, subject to calibration."
+                "InfiniBand user-space multi-rail (all/half/1) or single-rail CPU RDMA contention (ib_write_bw SW), "
+                "subject to calibration."
             )
         else:
             if fabrics is None:
-                fabrics = discover(args.nodes, args.peer, args.gpus_per_node)
+                fabrics = discover(
+                    args.nodes,
+                    args.peer,
+                    args.gpus_per_node,
+                    master_addr=args.master_addr,
+                    contention_gbps=args.ib_contention_gbps,
+                )
             run_sweep(args, appendix, fabrics, launch_configs, select_fixed_targets if args.bandwidth_only else None)
 
 
@@ -718,7 +848,11 @@ def select_fixed_targets(args, configs):
 
 
 def plot_packing_results(args, configs):
-    import matplotlib
+    try:
+        import matplotlib
+    except ImportError:
+        print("Skipping packing comparison plots: matplotlib is not installed.", flush=True)
+        return
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt

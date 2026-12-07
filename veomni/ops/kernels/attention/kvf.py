@@ -253,6 +253,123 @@ class _KVF(torch.autograd.Function):
         return dq, dk_wait(), dv_wait(), None, None, None, None, None, None, None, None
 
 
+class _DenseFlash(torch.autograd.Function):
+    """Run ATen FlashAttention on dense or key-compacted [B, S, H, D] tensors."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, scale, lengths):
+        q, k, v = (x.transpose(1, 2).contiguous() for x in (query, key, value))
+        k_compact, v_compact, layout = _select_keys(k, v, lengths)
+        state = _flash(q, k_compact, v_compact, scale, layout)
+        ctx.scale = scale
+        ctx.flash_sizes = (state.max_q, state.max_k)
+        ctx.save_for_backward(
+            q,
+            k_compact,
+            v_compact,
+            layout.indices if layout is not None else None,
+            state.output,
+            state.lse,
+            state.cu_q,
+            state.cu_k,
+            state.seed,
+            state.offset,
+        )
+        return state.output.transpose(1, 2)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        q, k_compact, v_compact, indices, out, lse, cu_q, cu_k, seed, offset = ctx.saved_tensors
+        max_q, max_k = ctx.flash_sizes
+        grad = grad_output.transpose(1, 2).contiguous()
+        if indices is None:
+            dq, dk, dv = torch.ops.aten._scaled_dot_product_flash_attention_backward(
+                grad,
+                q,
+                k_compact,
+                v_compact,
+                out,
+                lse,
+                cu_q,
+                cu_k,
+                max_q,
+                max_k,
+                0.0,
+                False,
+                seed,
+                offset,
+                scale=ctx.scale,
+            )
+            return dq.transpose(1, 2), dk.transpose(1, 2), dv.transpose(1, 2), None, None
+
+        batch, heads, width, _ = q.shape
+        dq, delta_k, delta_v = torch.ops.aten._flash_attention_backward(
+            grad.transpose(1, 2).flatten(0, 1),
+            q.transpose(1, 2).flatten(0, 1),
+            k_compact,
+            v_compact,
+            out.transpose(1, 2).flatten(0, 1),
+            lse.transpose(0, 1).reshape(heads, -1).contiguous(),
+            cu_q,
+            cu_k,
+            max_q,
+            max_k,
+            0.0,
+            False,
+            seed,
+            offset,
+            scale=ctx.scale,
+        )
+        dq = dq.unflatten(0, (batch, width))
+        dk = k_compact.new_zeros((batch * width, *k_compact.shape[1:]))
+        dv = v_compact.new_zeros((batch * width, *v_compact.shape[1:]))
+        dk.index_copy_(0, indices, delta_k)
+        dv.index_copy_(0, indices, delta_v)
+        return dq, dk.unflatten(0, (batch, width)), dv.unflatten(0, (batch, width)), None, None
+
+
+def can_use_wan_flash_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
+    """Check whether inputs satisfy the SM80+ ATen FlashAttention requirements."""
+    if not (query.is_cuda and key.is_cuda and value.is_cuda):
+        return False
+    if query.dtype not in (torch.float16, torch.bfloat16) or key.dtype != query.dtype or value.dtype != query.dtype:
+        return False
+    if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
+        return False
+    if query.shape[0] != key.shape[0] or query.shape[0] != value.shape[0]:
+        return False
+    if query.shape[2:] != key.shape[2:] or key.shape[1:] != value.shape[1:]:
+        return False
+    head_dim = query.size(-1)
+    if not 0 < head_dim <= 256 or min(query.size(1), key.size(1)) < 1:
+        return False
+    major, _ = torch.cuda.get_device_capability(query.device)
+    return major >= 8
+
+
+def dense_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    lengths: tuple[int, ...] | None = None,
+) -> torch.Tensor:
+    """Run exact ATen FlashAttention on [B, S_q, H, D] and [B, S_k, H, D] inputs."""
+    head_dim = query.size(-1)
+    if not 0 < head_dim <= 256:
+        raise ValueError("The FlashAttention backend supports head dimensions from 1 to 256.")
+    if lengths is not None and (
+        len(lengths) != query.size(0) or min(lengths) < 1 or max(lengths) != key.size(1) or query.size(1) != key.size(1)
+    ):
+        raise ValueError("Ragged dense FlashAttention needs one valid key length per row matching key width.")
+    scale = head_dim**-0.5
+    padding = (-head_dim) % 8
+    if not padding:
+        return _DenseFlash.apply(query, key, value, scale, lengths)
+    padded = [F.pad(x, (0, padding)) for x in (query, key, value)]
+    return _DenseFlash.apply(*padded, scale, lengths)[..., :head_dim]
+
+
 def kvf_attention(query, key, value, *, key_wait, value_wait, length, blocks, group, lengths=None, use_nvshmem=False):
     """Apply bidirectional KVF to matching sequence-sharded [B, S, H, D] inputs."""
     if query.ndim != 4 or query.shape != key.shape or query.shape != value.shape:

@@ -102,12 +102,14 @@ def slice_input_tensor(
     sp_world = dist.get_world_size(group)
     dim_size = x.shape[dim]
     unit = (dim_size + sp_world - 1) // sp_world
-    if padding and dim_size % sp_world:
-        padding_size = sp_world - (dim_size % sp_world)
-        x = pad_tensor(x, dim, padding_size, padding_value)
+    start = min(dim_size, unit * sp_rank)
+    end = min(dim_size, unit * (sp_rank + 1))
     slc = [slice(None)] * len(x.shape)
-    slc[dim] = slice(unit * sp_rank, unit * (sp_rank + 1))
-    return x[tuple(slc)].clone()
+    slc[dim] = slice(start, end)
+    shard = x[tuple(slc)].clone()
+    if padding and shard.shape[dim] < unit:
+        shard = pad_tensor(shard, dim, unit - shard.shape[dim], padding_value)
+    return shard
 
 
 def slice_input_tensor_scale_grad(

@@ -16,10 +16,12 @@ from diffusers.models.transformers.transformer_wan import (
     _get_added_kv_projections,
     _get_qkv_projections,
 )
+from torch.utils.checkpoint import checkpoint
 from transformers.modeling_outputs import ModelOutput
 
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.ops import VeomniOp
+from veomni.ops.kernels.attention.kvf import can_use_wan_flash_attention, dense_flash_attention
 
 from .....distributed.parallel_state import get_parallel_state
 from .....distributed.sequence_parallel import (
@@ -193,6 +195,14 @@ class WanSPAttnProcessor(WanAttnProcessor):
         video_self_attention: bool = False,
     ) -> torch.Tensor:
         dense = _DENSE_VIDEO_MASK.get() if video_self_attention else None
+        if (
+            skip_ulysses
+            and attention_mask is None
+            and isinstance(self.veomni_attn, VeomniOp)
+            and self.veomni_attn.impl in ("veomni_sdpa", "sdpa", "veomni_flash_attention_2", "flash_attention_2")
+            and can_use_wan_flash_attention(query, key, value)
+        ):
+            return dense_flash_attention(query, key, value, lengths=dense.lengths if dense is not None else None)
         bucket_mask = dense.keys if dense is not None else None
         if bucket_mask is not None:
             # FA2 unpads a (batch, tokens) mask. SDPA broadcasts over heads and queries.
@@ -589,6 +599,9 @@ def _run_wan_blocks(
     return hidden_states
 
 
+_OUTPUT_HEAD_CHUNK_TOKENS = 65536
+
+
 def _finish_wan_sample(self, hidden_states, temb, grid):
     parallel_state = get_parallel_state()
     batch_size = hidden_states.size(0)
@@ -615,8 +628,28 @@ def _finish_wan_sample(self, hidden_states, temb, grid):
 
     shift = shift.to(hidden_states.device)
     scale = scale.to(hidden_states.device)
-    hidden_states = (self.norm_out(hidden_states.float()) * (1 + scale) + shift).type_as(hidden_states)
-    hidden_states = self.proj_out(hidden_states)
+    seq_len = hidden_states.size(1)
+    if seq_len <= _OUTPUT_HEAD_CHUNK_TOKENS:
+        hidden_states = (self.norm_out(hidden_states.float()) * (1 + scale) + shift).type_as(hidden_states)
+        hidden_states = self.proj_out(hidden_states)
+    else:
+        use_ckpt = torch.is_grad_enabled() and self.gradient_checkpointing
+
+        def _project_chunk(chunk_h, chunk_scale, chunk_shift):
+            normed = (self.norm_out(chunk_h.float()) * (1 + chunk_scale) + chunk_shift).type_as(chunk_h)
+            return self.proj_out(normed)
+
+        projected = []
+        for start in range(0, seq_len, _OUTPUT_HEAD_CHUNK_TOKENS):
+            end = min(start + _OUTPUT_HEAD_CHUNK_TOKENS, seq_len)
+            c_scale = scale[:, start:end] if scale.size(1) > 1 else scale
+            c_shift = shift[:, start:end] if shift.size(1) > 1 else shift
+            chunk_h = hidden_states[:, start:end]
+            if use_ckpt:
+                projected.append(checkpoint(_project_chunk, chunk_h, c_scale, c_shift, use_reentrant=False))
+            else:
+                projected.append(_project_chunk(chunk_h, c_scale, c_shift))
+        hidden_states = torch.cat(projected, dim=1)
 
     hidden_states = hidden_states.reshape(
         batch_size, post_patch_num_frames, post_patch_height, post_patch_width, p_t, p_h, p_w, -1

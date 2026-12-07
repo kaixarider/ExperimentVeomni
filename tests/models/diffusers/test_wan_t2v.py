@@ -208,3 +208,38 @@ def test_wan_diffusers_save_preserves_module_ops(tmp_path):
     model.save_pretrained(tmp_path)
     assert json.loads((tmp_path / "config.json").read_text())["ops_implementation"] == config.ops_implementation
     assert type(config).from_pretrained(tmp_path).ops_implementation == config.ops_implementation
+
+
+def test_wan_t2v_chunked_output_head_checkpoint_parity(monkeypatch):
+    import veomni.models.diffusers.wan_t2v.wan_transformer.modeling_wan_transformer as wan_mod
+    from veomni.models import get_model_class
+
+    torch.manual_seed(7)
+    config = _tiny_config()
+    config._set_ops_implementation(_sdpa_ops_config())
+    model_cls = get_model_class(config)
+    ref_model = model_cls(config)
+    chunk_model = model_cls(config)
+    chunk_model.load_state_dict(ref_model.state_dict())
+    chunk_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    hidden = torch.randn(1, 4, 3, 4, 4, requires_grad=True)
+    hidden_chunk = hidden.detach().clone().requires_grad_(True)
+    # Exercise both 3D expanded timesteps (TI2V) and chunked checkpointing (_OUTPUT_HEAD_CHUNK_TOKENS=4 < 12 tokens).
+    timestep = torch.arange(12).reshape(1, 12)
+    context = torch.randn(1, 5, 32)
+    target = torch.randn_like(hidden)
+
+    ref_out = ref_model(latents=None, hidden_states=hidden, timestep=timestep, encoder_hidden_states=context, training_target=target)
+    ref_out.loss["mse_loss"].backward()
+
+    monkeypatch.setattr(wan_mod, "_OUTPUT_HEAD_CHUNK_TOKENS", 4)
+    chunk_out = chunk_model(
+        latents=None, hidden_states=hidden_chunk, timestep=timestep, encoder_hidden_states=context, training_target=target
+    )
+    chunk_out.loss["mse_loss"].backward()
+
+    torch.testing.assert_close(chunk_out.predictions[0], ref_out.predictions[0])
+    torch.testing.assert_close(hidden_chunk.grad, hidden.grad)
+    for (name, p_chunk), (_, p_ref) in zip(chunk_model.named_parameters(), ref_model.named_parameters(), strict=True):
+        torch.testing.assert_close(p_chunk.grad, p_ref.grad, msg=name)

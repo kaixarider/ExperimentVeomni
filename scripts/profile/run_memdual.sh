@@ -19,7 +19,8 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
   --nvshmem-symmetric-size SIZE
                        Heap per GPU. Default: NVSHMEM_SYMMETRIC_SIZE or 6G.
   --ib-rails N|all     Use all or the first N active InfiniBand ports on each node for NCCL and NVSHMEM.
-  --calibrate-link LINK Measure effective nvlink or ib bandwidth in place of training.
+  --calibrate-link ib  Measure effective cross-node InfiniBand bandwidth in place of training.
+  --profile-boundary   Profile bs=1 vs bs=2 step runtimes to calibrate long_boundary and R(s).
   --out-dir DIR        Logs and JSON results. Default: result/single in the checkout.
   --python PATH        Python executable in the training environment on both nodes.
   -h, --help           Show this help.
@@ -59,6 +60,7 @@ python_bin=$(command -v python || true)
 peer=
 ib_rails=
 calibrate_link=
+profile_boundary=0
 while (($#)); do
     case "$1" in
         --master-addr|--peer|--node-rank|--nodes|--gpus-per-node|--master-port|--modes|--out-dir|--ib-rails|--calibrate-link|--python|--nvshmem-symmetric-size)
@@ -80,6 +82,7 @@ while (($#)); do
             shift 2
             ;;
         --single-cross-node-group) single_cross_node_group=1; shift ;;
+        --profile-boundary) profile_boundary=1; shift ;;
         --) shift; break ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown launcher option $1. Put training overrides after --." ;;
@@ -128,13 +131,13 @@ if [[ -n $ib_rails ]]; then
     fabric_options+=(--ib-rails "$ib_rails")
 fi
 if [[ -n $calibrate_link ]]; then
-    [[ $calibrate_link == nvlink || $calibrate_link == ib ]] || fail "Unknown calibration link: $calibrate_link"
-    if [[ $calibrate_link == ib ]]; then
-        [[ $nodes == 2 && -n $ib_rails ]] || fail "IB calibration needs two nodes and --ib-rails."
-    else
-        "$python_bin" "$script_dir/memdual_bandwidth.py" verify-nvlink "$gpus"
-    fi
+    [[ $calibrate_link == ib ]] || fail "Only --calibrate-link ib is supported for cross-node bandwidth calibration."
+    [[ $nodes == 2 && -n $ib_rails ]] || fail "IB calibration needs two nodes and --ib-rails."
     fabric_options+=(--calibrate-link "$calibrate_link")
+fi
+if ((profile_boundary)); then
+    [[ -z $calibrate_link ]] || fail "Cannot combine --profile-boundary and --calibrate-link."
+    fabric_options+=(--profile-boundary)
 fi
 
 mkdir -p -- "$out_dir"
@@ -146,7 +149,10 @@ if [[ -n $peer ]]; then
     if ((single_cross_node_group)); then
         peer_topology=(--single-cross-node-group)
     fi
-    printf -v remote_command '%q ' bash "$script_path" "$config" \
+    peer_env=(env "PATH=$(dirname "$python_bin"):\$PATH")
+    [[ -n ${LD_LIBRARY_PATH:-} ]] && peer_env+=("LD_LIBRARY_PATH=$LD_LIBRARY_PATH")
+    [[ -n ${PYTHONPATH:-} ]] && peer_env+=("PYTHONPATH=$PYTHONPATH")
+    printf -v remote_command '%q ' "${peer_env[@]}" bash "$script_path" "$config" \
         --master-addr "$master_addr" --master-port "$master_port" --node-rank 1 \
         --nodes "$nodes" --gpus-per-node "$gpus" --modes "$modes" --out-dir "$out_dir" \
         --nvshmem-symmetric-size "$nvshmem_symmetric_size" \
@@ -159,11 +165,30 @@ fi
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export MEMDUAL_REORDER_RANKS=$((nodes == 2 && !single_cross_node_group))
 export NVSHMEM_SYMMETRIC_SIZE="$nvshmem_symmetric_size"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 if [[ -n $calibrate_link ]]; then
     "$python_bin" -m torch.distributed.run --nnodes="$nodes" --nproc-per-node="$gpus" \
         --node-rank="$node_rank" --master-addr="$master_addr" --master-port="$master_port" --rdzv-conf=timeout=90 \
         "$script_dir/memdual_microbenchmark.py" --link "$calibrate_link" --dp "${dp_replicas:-1}" \
         --output "$out_dir/calibration.json" 2>&1 | tee -- "$out_dir/calibration.node$node_rank.log"
+    if [[ -n $peer ]]; then wait "$peer_pid"; trap - EXIT; fi
+    exit 0
+fi
+if ((profile_boundary)); then
+    printf 'Node %s profiling anchor boundary\n' "$node_rank"
+    "$python_bin" -m torch.distributed.run --nnodes="$nodes" --nproc-per-node="$gpus" \
+        --rdzv-backend=static --node-rank="$node_rank" --master-addr="$master_addr" \
+        --master-port="$master_port" --rdzv-conf=timeout=90 \
+        --no-python /bin/bash -c '
+            if ((MEMDUAL_REORDER_RANKS)); then
+                half=$((LOCAL_WORLD_SIZE / 2))
+                export RANK=$(( (LOCAL_RANK / half) * LOCAL_WORLD_SIZE + GROUP_RANK * half + LOCAL_RANK % half ))
+            fi
+            exec "$@"
+        ' _ "$python_bin" "$script_dir/profile_anchor_boundary.py" "$config" \
+        --profile.output "$out_dir/anchor_profile.json" --profile.plot "$out_dir/anchor_profile.png" \
+        --train.checkpoint.output_dir "$out_dir/runargs/profile" \
+        "${topology[@]}" "${overrides[@]}" 2>&1 | tee -- "$out_dir/anchor_profile.node$node_rank.log"
     if [[ -n $peer ]]; then wait "$peer_pid"; trap - EXIT; fi
     exit 0
 fi

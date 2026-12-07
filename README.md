@@ -21,10 +21,10 @@
 Run on node 0 with two 8-GPU nodes, shared paths, and passwordless SSH.
 
 ```bash
-python scripts/profile/run_memdual_matrix.py \
-  --t2v-model /shared/models/t2v --ti2v-model /shared/models/ti2v \
-  --datasets /shared/meta/panda.csv /shared/meta/webvid.csv /shared/meta/mira.parquet \
-  --master-addr "$MASTER_ADDR" --peer user@node1
+MASTER_ADDR="$MASTER_ADDR" PEER="user@node1" \
+T2V_MODEL=/shared/models/t2v TI2V_MODEL=/shared/models/ti2v \
+PANDA_META=/shared/meta/panda.csv WEBVID_META=/shared/meta/webvid.csv MIRA_META=/shared/meta/mira.parquet \
+  bash scripts/profile/run_node0_all.sh
 ```
 
 The metadata experiments use clip durations from the three datasets to generate
@@ -39,12 +39,12 @@ Synthetic KVF pairs each fixed duration with an async-Ulysses baseline. The
 default matrix also runs these pairs with one cross-node Ulysses group at CP 10
 for T2V (5 GPUs per node) and CP 12 for TI2V (6 GPUs per node).
 Mixed workloads compare `anchor` and `combined` with Compute-Aware Bucketing, SPFHP, BFD and a single
-Fixed Target. Every scheduler uses native dense video batches and the same SP-rounded, padded token budget. The matrix tunes the 50, 100, 150 and 200 second H800 budgets
-at native bandwidth on the same videos and reuses the fastest τ throughout the sweep.
+Fixed Target. Every scheduler uses native dense video batches, the unified ATen FlashAttention backend (including key-compacted varlen FlashAttention on mixed-length batches), and the same SP-rounded, padded token budget. Before running mixed workloads, the matrix profiles `bs=1` vs `bs=2` step runtimes per model (`result/<model>/anchor_profile/`) to calibrate `long_boundary` and quadratic `runtime_coefficients`, and tunes the 50, 100, 150 and 200 second H800 budgets
+at native bandwidth on the same videos, reusing the fastest τ throughout the sweep.
 Each run saves a log per node and a metrics JSON under `result/<model>/<workload>/`.
 Add `--short-skew-sweep` to compare 50%, 80%, 90%, 96% and 98% short videos at a fixed pack capacity, with medium videos excluded.
 Mixed-length runs report the makespan of the same DP-aligned video cohort and normalize it to Anchor. Fixed-duration KVF runs default to 5 warmup and 20 measured steps.
-The matrix then checks for controllable NVLink or multi-port InfiniBand and
+The matrix then checks for cross-node InfiniBand (user-space multi-rail HCA selection or single-rail `ib_write_bw --rate_limit_type=SW` CPU-DRAM bypass contention) and
 appends bandwidth curves for the same workloads. Add `--bandwidth-only` to
 run just the appendix, or `--skip-bandwidth` for the original matrix.
 Before and after throttling, matched NCCL and native NVSHMEM P2P and
