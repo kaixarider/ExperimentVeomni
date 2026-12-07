@@ -29,6 +29,7 @@ FIXED_TARGET_MS = (50_000, 100_000, 150_000, 200_000)
 REFERENCE_GPU = "NVIDIA H800 80GB"
 H800_SXM_DENSE_BF16_FLOPS_PER_SECOND = 989.5e12
 KVF_SECONDS = (14, 21, 28, 35)
+KVF_BLOCK_CANDIDATES = (3, 4, 5, 6, 8, 12)
 EXTRA_KVF_CP = {"t2v": 10, "ti2v": 12}
 TRACE_RATIOS = ((1, 0, 49), (1, 3, 6), (1, 49, 50), (1, 6, 3), (3, 1, 6), (3, 6, 1), (6, 1, 3), (6, 3, 1))
 SHORT_SKEW_RATIOS = ((1, 0, 1), (1, 0, 4), (1, 0, 9), (1, 0, 24), (1, 0, 49))
@@ -49,6 +50,8 @@ class WanModel:
     rope_max_seq_len: int
     hidden_size: int
     num_layers: int
+    num_attention_heads: int = 0
+    attention_head_dim: int = 0
 
 
 def parse_ratio(value):
@@ -150,7 +153,31 @@ def parse_args():
     parser.add_argument(
         "--nvshmem-symmetric-size",
         metavar="SIZE",
-        help="NVSHMEM heap per GPU (default: NVSHMEM_SYMMETRIC_SIZE or 6G).",
+        help="NVSHMEM heap per GPU (default: NVSHMEM_SYMMETRIC_SIZE or 8G).",
+    )
+    parser.add_argument(
+        "--kvf-query-blocks",
+        type=int,
+        help="Pin one fixed KVF Q-block count and skip the Q-block ablation sweep.",
+    )
+    parser.add_argument(
+        "--skip-kvf-block-ablation",
+        action="store_true",
+        help="Skip the Q-block count ablation sweep and use kvf_query_blocks=4.",
+    )
+    parser.add_argument(
+        "--kvf-block-candidates",
+        type=int,
+        nargs="+",
+        default=list(KVF_BLOCK_CANDIDATES),
+        metavar="BLOCKS",
+        help="Candidate Q-block counts for the Sec. 5.2.3 ablation and auto-selection (default: 3 4 5 6 8 12).",
+    )
+    parser.add_argument(
+        "--kvf-ablation-steps",
+        type=int,
+        default=10,
+        help="Measured steps per point during the Q-block ablation sweep (default: 10).",
     )
     parser.add_argument(
         "--kvf-seconds",
@@ -217,6 +244,13 @@ def parse_args():
         parser.error("--boundary-candidates must be positive and --boundary-tolerance must lie in (0, 0.5).")
     if args.ib_contention_gbps is not None and any(rate <= 0 for rate in args.ib_contention_gbps):
         parser.error("--ib-contention-gbps values must be positive integers.")
+    if args.kvf_query_blocks is not None and args.kvf_query_blocks < 1:
+        parser.error("--kvf-query-blocks must be a positive integer.")
+    if not args.kvf_block_candidates or any(b < 1 for b in args.kvf_block_candidates):
+        parser.error("--kvf-block-candidates must specify positive integers.")
+    args.kvf_block_candidates = sorted(set(args.kvf_block_candidates))
+    if args.kvf_ablation_steps < 1:
+        parser.error("--kvf-ablation-steps must be positive.")
     if not args.bandwidth_only and not (args.t2v_model and args.ti2v_model and args.datasets):
         parser.error("Provide --t2v-model, --ti2v-model and --datasets.")
     if args.steps < 0 or args.warmup_steps < 0:
@@ -246,8 +280,9 @@ def parse_args():
         if args.nodes == 2 and not args.skip_extra_kvf_cp and cp_size // 2 <= args.gpus_per_node
     }
     packing_runs = 1 + len(ANCHOR_MODES) + len(FIXED_MODES) + len(ratios) * (2 + len(ANCHOR_MODES))
-    fixed_runs = len(FIXED_MODES) * len(args.kvf_seconds)
-    runs = 2 + 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs
+    fixed_runs = (1 + len(FIXED_MODES)) * len(args.kvf_seconds)
+    ablation_runs = 2 * len(args.kvf_seconds) * (2 + len(args.kvf_block_candidates))
+    runs = max(ablation_runs, 2 + 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs)
     if not 0 <= args.node_rank < args.nodes or not 1 <= args.master_port <= 65536 - runs:
         parser.error(f"Invalid node rank or base port for {runs} consecutive rendezvous ports.")
     if args.gpus_per_node % 2 or args.gpus_per_node < (4 if args.nodes == 1 else 2):
@@ -288,6 +323,8 @@ def load_model(kind, path, ulysses_size, extra_ulysses_size=None):
         config.get("rope_max_seq_len", 1024),
         config["num_attention_heads"] * config["attention_head_dim"],
         config["num_layers"],
+        config["num_attention_heads"],
+        config["attention_head_dim"],
     )
 
 
@@ -479,6 +516,9 @@ def write_config(
     fixed_target=None,
     fixed_target_ms=None,
     calibration=None,
+    kvf_query_blocks=None,
+    warmup_override=None,
+    steps_override=None,
 ):
     directory = args.out_dir / model.kind / workload
     directory.mkdir(parents=True, exist_ok=True)
@@ -526,11 +566,12 @@ def write_config(
         "metadata_path": metadata_path,
         "synthetic": synthetic,
         "bucket_width": args.bucket_width,
-        "warmup_steps": args.warmup_steps,
-        "steps": args.steps,
+        "warmup_steps": args.warmup_steps if warmup_override is None else warmup_override,
+        "steps": args.steps if steps_override is None else steps_override,
         "measure_makespan": metadata is not None or trace_ratio is not None,
         "fixed_target_runtime": fixed_target,
         "fixed_target_runtime_ms": fixed_target_ms,
+        "kvf_query_blocks": kvf_query_blocks,
     }
     config = {
         "model": {
@@ -638,7 +679,231 @@ def profile_model_boundaries(args, models, ulysses_size):
     return calibrations
 
 
-def packing_configs(args, model, workload, ulysses_size, *, metadata=None, trace_ratio=None, calibration=None):
+def _parse_byte_size(text: str) -> int:
+    units = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGTP])?I?B?", text.strip().upper())
+    if not match:
+        raise ValueError(f"Cannot parse byte size {text!r}; use forms like 8G or 512M.")
+    return int(float(match.group(1)) * units[match.group(2) or ""])
+
+
+def _kvf_symmetric_bytes_needed(model: WanModel, max_tokens: int, ulysses_size: int, blocks: int) -> int:
+    local_rows = max(1, math.ceil(max_tokens / ulysses_size))
+    rows = math.ceil(local_rows / min(blocks, local_rows))
+    padded_head_dim = math.ceil(model.attention_head_dim / 8) * 8
+    return 8 * rows * model.num_attention_heads * padded_head_dim * 2 + 64 * ulysses_size
+
+
+def _feasible_kvf_blocks(args, model: WanModel, max_tokens: int, ulysses_size: int) -> list[int]:
+    """Filter candidate Q-block counts so NVSHMEM symmetric slots always stay within 85% of the heap."""
+    if args.kvf_backend != "nvshmem":
+        return list(args.kvf_block_candidates)
+    heap_str = args.nvshmem_symmetric_size or os.environ.get("NVSHMEM_SYMMETRIC_SIZE") or "8G"
+    safe_limit = int(_parse_byte_size(heap_str) * 0.85)
+    valid = [
+        b for b in args.kvf_block_candidates if _kvf_symmetric_bytes_needed(model, max_tokens, ulysses_size, b) <= safe_limit
+    ]
+    if valid:
+        return valid
+    local_rows = max(1, math.ceil(max_tokens / ulysses_size))
+    padded_head_dim = math.ceil(model.attention_head_dim / 8) * 8
+    bytes_per_row = 8 * model.num_attention_heads * padded_head_dim * 2
+    max_rows = max(1, (safe_limit - 64 * ulysses_size) // max(1, bytes_per_row))
+    min_blocks = min(local_rows, math.ceil(local_rows / max_rows))
+    return [max(1, min_blocks)]
+
+
+def plot_kvf_block_ablation(summary: dict, output_path: Path) -> None:
+    try:
+        import matplotlib
+    except ImportError:
+        print(f"Skipping KVF block ablation plot {output_path}: matplotlib is not installed.", flush=True)
+        return
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    durations = [int(k) for k in summary["durations"]]
+    labels = [f"{s}s" for s in durations]
+    candidates = summary["candidate_blocks"]
+
+    fig, (ax_e2e, ax_wait) = plt.subplots(1, 2, figsize=(12, 4.5), layout="constrained")
+    std_norm = []
+    async_norm = []
+    for sec in durations:
+        row = summary["durations"][str(sec)]
+        ref = row["standard_ms_per_step"]
+        std_norm.append(1.0)
+        async_norm.append(row["async_ms_per_step"] / ref)
+
+    ax_e2e.plot(labels, std_norm, "k--", label="Standard Ulysses")
+    ax_e2e.plot(labels, async_norm, "s--", label="Async Ulysses")
+    for blocks in candidates:
+        e2e_vals = []
+        wait_vals = []
+        xs = []
+        for sec, lbl in zip(durations, labels, strict=True):
+            entry = summary["durations"][str(sec)]["blocks"].get(str(blocks))
+            if entry is None:
+                continue
+            xs.append(lbl)
+            e2e_vals.append(entry["e2e_ms_per_step"] / summary["durations"][str(sec)]["standard_ms_per_step"])
+            wait_vals.append(entry["exposed_wait_max_ms_per_step"])
+        if xs:
+            ax_e2e.plot(xs, e2e_vals, "o-", label=f"KVF Q-blocks={blocks}")
+            ax_wait.plot(xs, wait_vals, "o-", label=f"KVF Q-blocks={blocks}")
+
+    ax_e2e.set(xlabel="Video duration", ylabel="Normalized step time (Standard = 1.0)", title="E2E Step Time vs Q-Blocks")
+    ax_e2e.legend(fontsize="small")
+    ax_wait.set(xlabel="Video duration", ylabel="Max exposed wait (ms/step)", title="Exposed Communication Wait vs Q-Blocks")
+    ax_wait.legend(fontsize="small")
+    fig.suptitle(f"{summary['model']} KVF Q-Block Ablation (selected model winner = {summary['model_winner']})")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=160)
+    plt.close(fig)
+
+
+def select_kvf_query_blocks(args, models, ulysses_size, calibrations):
+    """Run the Sec. 5.2.3 Q-block count ablation and choose optimal blocks per duration and per model."""
+    if args.kvf_query_blocks is not None or args.skip_kvf_block_ablation:
+        chosen = args.kvf_query_blocks if args.kvf_query_blocks is not None else 4
+        per_duration = {(m.kind, sec): chosen for m in models for sec in args.kvf_seconds}
+        per_model = {m.kind: chosen for m in models}
+        return per_duration, per_model
+
+    ablation_steps = min(args.kvf_ablation_steps, args.steps) if args.steps > 0 else args.kvf_ablation_steps
+    ablation_warmup = min(args.warmup_steps, 3)
+    ceiling_seconds = max([args.trace_max_seconds, math.ceil(args.metadata_max_seconds), *args.kvf_seconds])
+
+    model_candidates = {}
+    cases = []
+    case_index = defaultdict(dict)
+    ref_index = {}
+    for model in models:
+        _, ceiling_tokens = synthetic_workload(args, model, seconds=ceiling_seconds, trace_ratio=None, metadata_frames=None)
+        if args.max_pack_tokens is not None:
+            ceiling_tokens = max(ceiling_tokens, args.max_pack_tokens)
+        feasible = _feasible_kvf_blocks(args, model, ceiling_tokens, ulysses_size)
+        model_candidates[model.kind] = feasible
+        skipped = [b for b in args.kvf_block_candidates if b not in feasible]
+        if skipped:
+            print(
+                f"{model.kind}/kvf_block_ablation: skipping Q-block counts {skipped} exceeding 85% of NVSHMEM heap; "
+                f"testing feasible counts {feasible}.",
+                flush=True,
+            )
+        for sec in args.kvf_seconds:
+            ref_cfg = write_config(
+                args,
+                model,
+                f"kvf_block_ablation/{sec}s/reference",
+                ulysses_size,
+                seconds=sec,
+                calibration=calibrations[model.kind],
+                warmup_override=ablation_warmup,
+                steps_override=ablation_steps,
+            )
+            cases.append((ref_cfg, ("baseline-sync", "baseline"), ulysses_size, 2))
+            ref_index[model.kind, sec] = ref_cfg.parent
+            for blocks in feasible:
+                blk_cfg = write_config(
+                    args,
+                    model,
+                    f"kvf_block_ablation/{sec}s/blocks_{blocks}",
+                    ulysses_size,
+                    seconds=sec,
+                    calibration=calibrations[model.kind],
+                    kvf_query_blocks=blocks,
+                    warmup_override=ablation_warmup,
+                    steps_override=ablation_steps,
+                )
+                cases.append((blk_cfg, ("kvf",), ulysses_size, 2))
+                case_index[model.kind, sec][blocks] = blk_cfg.parent
+
+    if args.dry_run:
+        for model in models:
+            print(
+                f"{model.kind}/kvf_block_ablation: sweep Q-blocks {model_candidates[model.kind]} "
+                f"(+ Standard/Async reference) across {list(args.kvf_seconds)}s at native bandwidth; "
+                "select per-duration winners for synthetic_fixed and model-wide winner for mixed/extra-CP runs."
+            )
+        default_per_dur = {(m.kind, sec): model_candidates[m.kind][0] for m in models for sec in args.kvf_seconds}
+        default_per_mod = {m.kind: model_candidates[m.kind][0] for m in models}
+        return default_per_dur, default_per_mod
+
+    launch_configs(args, cases, args.out_dir, ("--", "--benchmark.tune_kvf_blocks", "true"))
+
+    per_duration = {}
+    per_model = {}
+    for model in models:
+        feasible = model_candidates[model.kind]
+        norm_scores = defaultdict(list)
+        duration_records = {}
+        for sec in args.kvf_seconds:
+            ref_dir = ref_index[model.kind, sec]
+            std_metrics = json.loads((ref_dir / f"baseline-sync.node{args.node_rank}.json").read_text())
+            async_metrics = json.loads((ref_dir / f"baseline.node{args.node_rank}.json").read_text())
+            block_entries = {}
+            for blocks in feasible:
+                blk_dir = case_index[model.kind, sec][blocks]
+                metrics = json.loads((blk_dir / f"kvf.node{args.node_rank}.json").read_text())
+                waits = metrics.get("kvf_exposed_wait_ms_per_step") or {}
+                block_entries[blocks] = {
+                    "e2e_ms_per_step": metrics["e2e_ms_per_step"],
+                    "samples_per_second": metrics["samples_per_second"],
+                    "exposed_wait_mean_ms_per_step": waits.get("mean_across_ranks"),
+                    "exposed_wait_max_ms_per_step": waits.get("max_across_ranks"),
+                }
+            winner = min(feasible, key=lambda b: block_entries[b]["e2e_ms_per_step"])
+            best_ms = block_entries[winner]["e2e_ms_per_step"]
+            per_duration[model.kind, sec] = winner
+            for blocks in feasible:
+                norm_scores[blocks].append(block_entries[blocks]["e2e_ms_per_step"] / best_ms)
+            duration_records[str(sec)] = {
+                "winner_kvf_query_blocks": winner,
+                "standard_ms_per_step": std_metrics["e2e_ms_per_step"],
+                "async_ms_per_step": async_metrics["e2e_ms_per_step"],
+                "blocks": {str(b): row for b, row in block_entries.items()},
+            }
+        model_winner = min(feasible, key=lambda b: sum(norm_scores[b]) / len(norm_scores[b]))
+        per_model[model.kind] = model_winner
+        if args.node_rank == 0:
+            ablation_dir = args.out_dir / model.kind / "kvf_block_ablation"
+            summary = {
+                "model": model.kind,
+                "cp": ulysses_size,
+                "dp": 2,
+                "num_attention_heads": model.num_attention_heads,
+                "heads_per_rank": model.num_attention_heads // ulysses_size,
+                "candidate_blocks": feasible,
+                "ablation_warmup_steps": ablation_warmup,
+                "ablation_steps": ablation_steps,
+                "per_duration_winners": {str(sec): per_duration[model.kind, sec] for sec in args.kvf_seconds},
+                "mean_normalized_step_time": {str(b): sum(norm_scores[b]) / len(norm_scores[b]) for b in feasible},
+                "model_winner": model_winner,
+                "durations": duration_records,
+            }
+            (ablation_dir / "ablation_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            plot_kvf_block_ablation(summary, ablation_dir / "kvf_block_ablation.png")
+            print(
+                f"{model.kind}/kvf_block_ablation: selected per-duration winners {summary['per_duration_winners']} "
+                f"and model winner kvf_query_blocks={model_winner}",
+                flush=True,
+            )
+    return per_duration, per_model
+
+
+def packing_configs(
+    args,
+    model,
+    workload,
+    ulysses_size,
+    *,
+    metadata=None,
+    trace_ratio=None,
+    calibration=None,
+    kvf_query_blocks=None,
+):
     if args.fixed_target_runtime is None:
         # QK^T and PV cost 4 * layers * hidden_size * L² in forward.
         # Estimate forward and backward as 3x forward at the CP group's dense peak.
@@ -658,10 +923,18 @@ def packing_configs(args, model, workload, ulysses_size, *, metadata=None, trace
             fixed_target=target,
             fixed_target_ms=target_ms,
             calibration=calibration,
+            kvf_query_blocks=kvf_query_blocks,
         )
         yield config, ("baseline",), ulysses_size, 2
     config = write_config(
-        args, model, workload, ulysses_size, metadata=metadata, trace_ratio=trace_ratio, calibration=calibration
+        args,
+        model,
+        workload,
+        ulysses_size,
+        metadata=metadata,
+        trace_ratio=trace_ratio,
+        calibration=calibration,
+        kvf_query_blocks=kvf_query_blocks,
     )
     # Metadata also has a KVF-only comparison with fixed-size microbatches.
     modes = (*FIXED_MODES, *ANCHOR_MODES) if metadata is not None else ("baseline", *ANCHOR_MODES)
@@ -718,17 +991,33 @@ def main():
         seed=DATA_SEED,
     )
     calibrations = profile_model_boundaries(args, models, ulysses_size)
+    kvf_by_duration, kvf_by_model = select_kvf_query_blocks(args, models, ulysses_size, calibrations)
     configs = []
     for model in models:
         calibration = calibrations[model.kind]
+        model_blocks = kvf_by_model[model.kind]
         configs.extend(
-            packing_configs(args, model, "metadata", ulysses_size, metadata=(raw_frames, mix), calibration=calibration)
+            packing_configs(
+                args,
+                model,
+                "metadata",
+                ulysses_size,
+                metadata=(raw_frames, mix),
+                calibration=calibration,
+                kvf_query_blocks=model_blocks,
+            )
         )
         for seconds in args.kvf_seconds:
             fixed = write_config(
-                args, model, f"synthetic_fixed/{seconds}s", ulysses_size, seconds=seconds, calibration=calibration
+                args,
+                model,
+                f"synthetic_fixed/{seconds}s",
+                ulysses_size,
+                seconds=seconds,
+                calibration=calibration,
+                kvf_query_blocks=kvf_by_duration[model.kind, seconds],
             )
-            configs.append((fixed, FIXED_MODES, ulysses_size, 2))
+            configs.append((fixed, ("baseline-sync", *FIXED_MODES), ulysses_size, 2))
         traces = [("synthetic_trace", args.trace_ratios)]
         if args.short_skew_sweep:
             traces.append(("synthetic_short_skew", SHORT_SKEW_RATIOS))
@@ -743,6 +1032,7 @@ def main():
                         ulysses_size,
                         trace_ratio=(long, medium, short),
                         calibration=calibration,
+                        kvf_query_blocks=model_blocks,
                     )
                 )
 
@@ -753,9 +1043,16 @@ def main():
         for seconds in args.kvf_seconds:
             workload = f"synthetic_fixed_cp{cp_size}/{seconds}s"
             fixed = write_config(
-                args, model, workload, cp_size, dp_replicas=1, seconds=seconds, calibration=calibrations[model.kind]
+                args,
+                model,
+                workload,
+                cp_size,
+                dp_replicas=1,
+                seconds=seconds,
+                calibration=calibrations[model.kind],
+                kvf_query_blocks=kvf_by_model[model.kind],
             )
-            configs.append((fixed, FIXED_MODES, cp_size, 1))
+            configs.append((fixed, ("baseline-sync", *FIXED_MODES), cp_size, 1))
 
     if not args.bandwidth_only or args.dry_run:
         configs = select_fixed_targets(args, configs)
@@ -766,7 +1063,7 @@ def main():
     if not args.skip_bandwidth:
         appendix = []
         for config, modes, cp, dp in configs:
-            if config.parent.parent.name.startswith("synthetic_fixed"):
+            if config.parent.parent.name.startswith("synthetic_fixed") and "baseline-sync" not in modes:
                 modes = ("baseline-sync", *modes)
             appendix.append((config, modes, cp, dp))
         if args.dry_run:

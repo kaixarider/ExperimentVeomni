@@ -53,6 +53,7 @@ class BenchmarkConfig:
     mode: Literal["baseline", "kvf", "anchor", "combined", "spfhp", "bfd", "bucketing"] = "combined"
     bucket_width: int = field(default=8, metadata={"help": "Temporal patch frames per dense video bucket."})
     tune_fixed_target: bool = False
+    tune_kvf_blocks: bool = False
     measure_makespan: Optional[bool] = field(
         default=None,
         metadata={"help": "Time a complete common DP-aligned cohort. Enabled by default for packing comparisons."},
@@ -139,6 +140,8 @@ def configure_benchmark(args):
         bench.fixed_target_runtime = bench.fixed_target_runtime_ms = None
     if bench.tune_fixed_target and (bench.mode != "baseline" or bench.fixed_target_runtime is None):
         raise ValueError("Fixed-target tuning requires a baseline with a runtime budget.")
+    if bench.tune_kvf_blocks and bench.mode not in ("kvf", "baseline"):
+        raise ValueError("KVF block ablation tuning applies only to kvf and baseline reference runs.")
     fixed_target = bench.fixed_target_runtime
     if fixed_target is not None and (not math.isfinite(fixed_target) or fixed_target <= 0):
         raise ValueError("Fixed runtime target must be finite and positive.")
@@ -668,15 +671,19 @@ def main():
         _reserve_benchmark_kvf(trainer, args.benchmark)
         result = run_benchmark(trainer, args.benchmark)
         close_nvshmem_kvf()
-        if dist.get_rank() == 0 or (args.benchmark.tune_fixed_target and int(os.environ["LOCAL_RANK"]) == 0):
+        is_node_tuning = args.benchmark.tune_fixed_target or args.benchmark.tune_kvf_blocks
+        if dist.get_rank() == 0 or (is_node_tuning and int(os.environ["LOCAL_RANK"]) == 0):
             payload = json.dumps(result, indent=2)
-            print(payload, flush=True)
+            if dist.get_rank() == 0:
+                print(payload, flush=True)
             if args.benchmark.output:
                 path = Path(args.benchmark.output)
-                if args.benchmark.tune_fixed_target:
-                    path = path.with_suffix(f".node{os.environ.get('GROUP_RANK', '0')}.json")
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(payload + "\n")
+                if is_node_tuning:
+                    node_path = path.with_suffix(f".node{os.environ.get('GROUP_RANK', '0')}.json")
+                    node_path.write_text(payload + "\n")
+                if dist.get_rank() == 0 and not args.benchmark.tune_fixed_target:
+                    path.write_text(payload + "\n")
     finally:
         trainer.base.destroy_distributed()
 

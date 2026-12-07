@@ -38,27 +38,46 @@ def _nvshmem_runtime():
         # The tensor interop API resolves only allocation bases. Use the host
         # API that accepts byte counts and interior symmetric addresses.
         put_signal_nbi = getattr(bindings, "putmem_signal_nbi_on_stream", None)
-        if put_signal_nbi is None:
+        wait_until_all = getattr(bindings, "uint64_wait_until_all_on_stream", None)
+        if put_signal_nbi is None or wait_until_all is None:
             from cuda.pathfinder import load_nvidia_dynamic_lib
 
             library = load_nvidia_dynamic_lib("nvshmem_host")
             host = ctypes.CDLL(library.abs_path or "libnvshmem_host.so.3")
-            put_signal_nbi = host.nvshmemx_putmem_signal_nbi_on_stream
-            put_signal_nbi.argtypes = (
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_void_p,
-                ctypes.c_uint64,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_void_p,
-            )
-            put_signal_nbi.restype = None
+            if put_signal_nbi is None:
+                put_signal_nbi = host.nvshmemx_putmem_signal_nbi_on_stream
+                put_signal_nbi.argtypes = (
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_void_p,
+                    ctypes.c_uint64,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                )
+                put_signal_nbi.restype = None
+            if wait_until_all is None and hasattr(host, "nvshmemx_uint64_wait_until_all_on_stream"):
+                wait_until_all = host.nvshmemx_uint64_wait_until_all_on_stream
+                wait_until_all.argtypes = (
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_uint64,
+                    ctypes.c_void_p,
+                )
+                wait_until_all.restype = None
         for name in ("quiet_on_stream", "signal_op_on_stream", "signal_wait_until_on_stream"):
             if not callable(getattr(bindings, name, None)):
                 raise AttributeError(f"Missing NVSHMEM4Py host binding {name}.")
-        return device_type, core, bindings, interop, put_signal_nbi
+        if wait_until_all is None:
+
+            def wait_until_all(ivars, nelems, _status, cmp_op, cmp_value, stream_handle):
+                for idx in range(nelems):
+                    bindings.signal_wait_until_on_stream(ivars + idx * 8, cmp_op, cmp_value, stream_handle)
+
+        return device_type, core, bindings, interop, put_signal_nbi, wait_until_all
     except (ImportError, AttributeError, OSError) as exc:
         raise RuntimeError(
             "Hybrid KVF requires NVSHMEM4Py with host NBI support and a matching NVSHMEM/CUDA runtime. "
@@ -97,7 +116,14 @@ class _RowExchange:
         self.peers = [i for i in range(self.size) if i != self.rank]
         self.capacity = 0
 
-        device_type, self.core, self.api, self.interop, self.put_signal_nbi = _nvshmem_runtime()
+        (
+            device_type,
+            self.core,
+            self.api,
+            self.interop,
+            self.put_signal_nbi,
+            self.wait_until_all,
+        ) = _nvshmem_runtime()
         torch.cuda.set_device(device)
         nvshmem_device = device_type(device.index)
         nvshmem_device.set_current()
@@ -109,7 +135,7 @@ class _RowExchange:
         self.core.init(
             device=nvshmem_device, uid=payload[0], rank=self.rank, nranks=self.size, initializer_method="uid"
         )
-        self.signal_add = int(self.core.SignalOp.SIGNAL_ADD)
+        self.signal_set = int(self.core.SignalOp.SIGNAL_SET)
         self.cmp_ge = int(self.core.ComparisonType.CMP_GE)
         self.send_stream = torch.cuda.Stream(device=device, priority=-1)
         self.recv_stream = torch.cuda.Stream(device=device, priority=-1)
@@ -117,7 +143,7 @@ class _RowExchange:
     @property
     def symmetric_bytes(self):
         """Bytes in this rank's symmetric tensors, excluding runtime overhead."""
-        return _SLOTS * (2 * self.capacity + 16) if self.capacity else 0
+        return _SLOTS * (2 * self.capacity + 16 * self.size) if self.capacity else 0
 
     def reserve(self, block_bytes):
         """Grow the slots collectively to fit a rank-local block."""
@@ -125,11 +151,13 @@ class _RowExchange:
             return
         self.free()
         # Each slot contains one outbound and one inbound full rank-local
-        # block, including all PE partitions. Grow only between pipelines.
+        # block, plus dedicated per-peer arrival/release signal words so each
+        # signal address has a single writer and uses posted SIGNAL_SET stores.
         self.send = self.interop.tensor((_SLOTS, block_bytes), dtype=torch.uint8)
         self.recv = self.interop.tensor((_SLOTS, block_bytes), dtype=torch.uint8)
-        self.signals = self.interop.tensor((_SLOTS, 2), dtype=torch.int64)
+        self.signals = self.interop.tensor((_SLOTS, 2, self.size), dtype=torch.int64)
         self.signals.zero_()
+        self.signals[:, :, self.rank] = torch.iinfo(torch.int64).max
         torch.cuda.current_stream(self.device).synchronize()
         dist.barrier(group=self.group)
         self.capacity = block_bytes
@@ -163,9 +191,9 @@ class _RowExchange:
         sending = self.send[slot, :nbytes].view(tensor.dtype).view(source.shape)
         receiving = self.recv[slot, :nbytes].view(tensor.dtype).view(source.shape)
         arrival, release = self.signals[slot, 0].data_ptr(), self.signals[slot, 1].data_ptr()
+        rank_signal_offset = self.rank * 8
         send_handle = self.send_stream.cuda_stream
         recv_handle = self.recv_stream.cuda_stream
-        others = len(self.peers)
 
         # A sender needs both local source completion and every reader's
         # release before reusing the slot. Local self-copy also waits for its
@@ -173,7 +201,7 @@ class _RowExchange:
         self.send_stream.wait_stream(torch.cuda.current_stream(self.device))
         if use:
             self.api.quiet_on_stream(send_handle)
-            self.api.signal_wait_until_on_stream(release, self.cmp_ge, use * others, send_handle)
+            self.wait_until_all(release, self.size, None, self.cmp_ge, use, send_handle)
             self.send_stream.wait_event(self.copied[slot])
         with torch.cuda.stream(self.send_stream):
             sending.copy_(source, non_blocking=True)
@@ -186,22 +214,22 @@ class _RowExchange:
                 receiving.data_ptr() + self.rank * chunk_bytes,
                 sending.data_ptr() + peer * chunk_bytes,
                 chunk_bytes,
-                arrival,
-                1,
-                self.signal_add,
+                arrival + rank_signal_offset,
+                use + 1,
+                self.signal_set,
                 peer,
                 send_handle,
             )
 
         self.recv_stream.wait_event(self_copy)
-        self.api.signal_wait_until_on_stream(arrival, self.cmp_ge, (use + 1) * others, recv_handle)
+        self.wait_until_all(arrival, self.size, None, self.cmp_ge, use + 1, recv_handle)
         with torch.cuda.stream(self.recv_stream):
             output = torch.empty(output_shape, device=self.device, dtype=tensor.dtype)
             _unpack_view(output, self.size, reverse).copy_(receiving, non_blocking=True)
         ready = self.recv_stream.record_event()
         self.copied[slot] = ready
         for peer in self.peers:
-            self.api.signal_op_on_stream(release, 1, self.signal_add, peer, recv_handle)
+            self.api.signal_op_on_stream(release + rank_signal_offset, use + 1, self.signal_set, peer, recv_handle)
 
         def wait():
             current = torch.cuda.current_stream(self.device)

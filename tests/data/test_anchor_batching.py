@@ -252,3 +252,42 @@ def test_ib_bandwidth_level_planning_and_validation():
     mid = sample_point(120.0)
     assert check_bandwidth(ref, restricted=False) == ""
     assert check_bandwidth(mid, restricted=True, tolerance=CONTENTION_TOLERANCE, previous=ref) == ""
+
+
+def test_kvf_block_ablation_heap_safety_filter():
+    from pathlib import Path
+
+    from scripts.profile.run_memdual_matrix import WanModel, _feasible_kvf_blocks, _parse_byte_size
+
+    assert _parse_byte_size("8G") == 8 * 1024**3
+    assert _parse_byte_size("512M") == 512 * 1024**2
+
+    t2v = WanModel(
+        kind="t2v",
+        pipeline=Path("."),
+        transformer=Path("."),
+        patch_size=(1, 2, 2),
+        vae_temporal_factor=4,
+        vae_spatial_factor=8,
+        rope_max_seq_len=1024,
+        hidden_size=5120,
+        num_layers=40,
+        num_attention_heads=40,
+        attention_head_dim=128,
+    )
+    max_tokens_35s = 219 * 67 * 120  # 1,760,760 tokens
+    args_8g = SimpleNamespace(
+        kvf_backend="nvshmem",
+        nvshmem_symmetric_size="8G",
+        kvf_block_candidates=[3, 4, 5, 6, 8, 12],
+    )
+    assert _feasible_kvf_blocks(args_8g, t2v, max_tokens_35s, 8) == [3, 4, 5, 6, 8, 12]
+
+    # Under a tighter 5G heap, blocks=3 (5.60 GiB) is safely filtered out while >=5 remain valid.
+    args_5g = SimpleNamespace(
+        kvf_backend="nvshmem",
+        nvshmem_symmetric_size="5G",
+        kvf_block_candidates=[3, 4, 5, 6, 8, 12],
+    )
+    filtered = _feasible_kvf_blocks(args_5g, t2v, max_tokens_35s, 8)
+    assert 3 not in filtered and 5 in filtered

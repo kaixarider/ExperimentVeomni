@@ -28,7 +28,7 @@ MASTER_ADDR="${MASTER_ADDR:-}"
 PEER="${PEER:-}"
 
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
-NVSHMEM_SYMMETRIC_SIZE="${NVSHMEM_SYMMETRIC_SIZE:-6G}"
+NVSHMEM_SYMMETRIC_SIZE="${NVSHMEM_SYMMETRIC_SIZE:-8G}"
 OUT_DIR="${OUT_DIR:-result}"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python || command -v python3 || true)}"
 # =============================================================================

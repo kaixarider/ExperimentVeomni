@@ -34,10 +34,8 @@ Use `--metadata-max-seconds` to change the cap.
 MemDual KVF uses NCCL for K/V and NVSHMEM for the Q/O pipeline. Install a
 matching [NVSHMEM4Py and CUDA runtime](https://docs.nvidia.com/nvshmem/release-notes-install-guide/install-guide/nvshmem4py-install-proc.html)
 on both nodes before running the matrix.
-The NVSHMEM heap defaults to `6G` per GPU. Use `--nvshmem-symmetric-size 8G` to override it.
-Synthetic KVF pairs each fixed duration with an async-Ulysses baseline. The
-default matrix also runs these pairs with one cross-node Ulysses group at CP 10
-for T2V (5 GPUs per node) and CP 12 for TI2V (6 GPUs per node).
+The NVSHMEM heap defaults to `8G` per GPU. Use `--nvshmem-symmetric-size 10G` to override it.
+Before running the main matrix, the launcher sweeps KVF Q-block counts (`3, 4, 5, 6, 8, 12` by default, supporting arbitrary non-divisible sequence splits independent of local head count) across the fixed durations (`result/<model>/kvf_block_ablation/`), selects the fastest Q-block count per duration for fixed-length comparisons (`Standard Ulysses`, `Async Ulysses` and `KVF`), and selects the best overall Q-block count per model for mixed-length `combined` and extra-CP runs (`CP 10` for T2V with 5 GPUs/node and `CP 12` for TI2V with 6 GPUs/node).
 Mixed workloads compare `anchor` and `combined` with Compute-Aware Bucketing, SPFHP, BFD and a single
 Fixed Target. Every scheduler uses native dense video batches, the unified ATen FlashAttention backend (including key-compacted varlen FlashAttention on mixed-length batches), and the same SP-rounded, padded token budget. Before running mixed workloads, the matrix profiles `bs=1` vs `bs=2` step runtimes per model (`result/<model>/anchor_profile/`) to calibrate `long_boundary` and quadratic `runtime_coefficients`, and tunes the 50, 100, 150 and 200 second H800 budgets
 at native bandwidth on the same videos, reusing the fastest τ throughout the sweep.

@@ -536,8 +536,8 @@ and `kvf_symmetric_bytes_per_rank`.
 Each Ulysses group follows the
 [NVSHMEM4Py UID bootstrap example](https://docs.nvidia.com/nvshmem/api/latest/examples/language_bindings/python/index.html#torch-distributed-processgroup-initialization-example).
 Its rank zero creates the UID and broadcasts it to the group before initialization.
-Both launchers set `NVSHMEM_SYMMETRIC_SIZE` to `6G` per GPU by default.
-Override it with the environment variable or `--nvshmem-symmetric-size 8G`.
+Both launchers set `NVSHMEM_SYMMETRIC_SIZE` to `8G` per GPU by default.
+Override it with the environment variable or `--nvshmem-symmetric-size 10G`.
 The flag takes precedence. The SSH launcher sends the same value to the
 peer. For manual launches, pass the same size on both nodes.
 Set node-specific NVSHMEM network variables on each host.
@@ -608,10 +608,11 @@ three video datasets. It runs the following workloads for each model.
 
 | Workload | Modes | Output directory under `result/<model>/` |
 | --- | --- | --- |
-| Fixed-length synthetic, per duration | `baseline`, `kvf` | `synthetic_fixed/<seconds>s/` |
-| Fixed-length synthetic, larger cross-node CP | `baseline`, `kvf` | `synthetic_fixed_cp<cp>/<seconds>s/` |
-| Trace-derived synthetic, per ratio | `spfhp`, `bfd`, `anchor`, `combined`, selected fixed target | `synthetic_trace/L<l>_M<m>_S<s>/` |
-| Dataset metadata with generated latents | `baseline`, `kvf`, `spfhp`, `bfd`, `anchor`, `combined`, selected fixed target | `metadata/` |
+| KVF Q-block count ablation (`3, 4, 5, 6, 8, 12`) | `baseline-sync`, `baseline`, `kvf` | `kvf_block_ablation/` |
+| Fixed-length synthetic, per duration (selected Q-blocks) | `baseline-sync`, `baseline`, `kvf` | `synthetic_fixed/<seconds>s/` |
+| Fixed-length synthetic, larger cross-node CP | `baseline-sync`, `baseline`, `kvf` | `synthetic_fixed_cp<cp>/<seconds>s/` |
+| Trace-derived synthetic, per ratio | `spfhp`, `bfd`, `bucketing`, `anchor`, `combined`, selected fixed target | `synthetic_trace/L<l>_M<m>_S<s>/` |
+| Dataset metadata with generated latents | `baseline`, `kvf`, `spfhp`, `bfd`, `bucketing`, `anchor`, `combined`, selected fixed target | `metadata/` |
 
 #### Bandwidth sensitivity appendix
 

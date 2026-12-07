@@ -17,7 +17,7 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
   --modes LIST         Comma-separated modes. Default: baseline,kvf,anchor,combined,spfhp,bfd,bucketing.
                        Also accepts baseline-sync and anchor-sync.
   --nvshmem-symmetric-size SIZE
-                       Heap per GPU. Default: NVSHMEM_SYMMETRIC_SIZE or 6G.
+                       Heap per GPU. Default: NVSHMEM_SYMMETRIC_SIZE or 8G.
   --ib-rails N|all     Use all or the first N active InfiniBand ports on each node for NCCL and NVSHMEM.
   --calibrate-link ib  Measure effective cross-node InfiniBand bandwidth in place of training.
   --profile-boundary   Profile bs=1 vs bs=2 step runtimes to calibrate long_boundary and R(s).
@@ -54,7 +54,7 @@ node_rank=${NODE_RANK:-0}
 master_addr=${MASTER_ADDR:-}
 master_port=${MASTER_PORT:-29500}
 modes=baseline,kvf,anchor,combined,spfhp,bfd,bucketing
-nvshmem_symmetric_size=${NVSHMEM_SYMMETRIC_SIZE:-6G}
+nvshmem_symmetric_size=${NVSHMEM_SYMMETRIC_SIZE:-8G}
 out_dir=result/single
 python_bin=$(command -v python || true)
 peer=
