@@ -34,22 +34,36 @@ from .utils import (
 )
 
 
-_ulysses_wait_observer: ContextVar[Callable | None] = ContextVar("ulysses_wait_observer", default=None)
+_UNSET_OBSERVER = object()
+_ulysses_wait_observer: ContextVar[ object ] = ContextVar("ulysses_wait_observer", default=_UNSET_OBSERVER)
+_process_ulysses_wait_observer: Callable | None = None
+
+
+def _current_ulysses_wait_observer() -> Callable | None:
+    """Resolve active wait observer across both Python main thread and C++ autograd backward threads."""
+    local = _ulysses_wait_observer.get()
+    if local is not _UNSET_OBSERVER:
+        return local  # type: ignore[return-value]
+    return _process_ulysses_wait_observer
 
 
 @contextmanager
 def observe_ulysses_waits(observer: Callable | None):
-    """Instrument the work waits issued by the KVF Ulysses exchange helper."""
+    """Instrument the work waits issued by Ulysses collectives and KVF exchange helpers."""
+    global _process_ulysses_wait_observer
+    prev_process = _process_ulysses_wait_observer
+    _process_ulysses_wait_observer = observer
     token = _ulysses_wait_observer.set(observer)
     try:
         yield
     finally:
         _ulysses_wait_observer.reset(token)
+        _process_ulysses_wait_observer = prev_process
 
 
 def wait_ulysses(wait: Callable):
     """Enqueue a Ulysses wait with optional benchmark instrumentation."""
-    observer = _ulysses_wait_observer.get()
+    observer = _current_ulysses_wait_observer()
     if observer is None:
         wait()
     else:
@@ -107,14 +121,15 @@ def _all_to_all(
     seq_world_size = dist.get_world_size(group)
     input_list = [t.contiguous() for t in torch.tensor_split(local_input, seq_world_size, scatter_dim)]
     output_list = [torch.empty_like(input_list[0]) for _ in range(seq_world_size)]
-    comm = dist.all_to_all(output_list, input_list, group=group, async_op=async_op)
     if async_op:
+        comm = dist.all_to_all(output_list, input_list, group=group, async_op=True)
 
         def wait():
-            comm.wait()
+            wait_ulysses(comm.wait)
             return torch.cat(output_list, dim=gather_dim).contiguous()
 
         return wait
+    wait_ulysses(lambda: dist.all_to_all(output_list, input_list, group=group, async_op=False))
     return torch.cat(output_list, dim=gather_dim).contiguous()
 
 
@@ -149,7 +164,7 @@ def _all_to_all_single(
     x = x.contiguous()
     output = torch.empty_like(x)
     if not async_op:
-        observer = wait_observer if wait_observer is not None else _ulysses_wait_observer.get()
+        observer = wait_observer if wait_observer is not None else _current_ulysses_wait_observer()
         if observer is None:
             dist.all_to_all_single(output, x, group=group, async_op=False)
         else:
@@ -161,10 +176,11 @@ def _all_to_all_single(
     comm = dist.all_to_all_single(output, x, group=group, async_op=True)
 
     def wait():
-        if wait_observer is None:
+        observer = wait_observer if wait_observer is not None else _current_ulysses_wait_observer()
+        if observer is None:
             comm.wait()
         else:
-            wait_observer(comm.wait)
+            observer(comm.wait)
         if scatter_dim == 0:
             return torch.cat(output.split(x.size(0) // sp_world_size), dim=gather_dim)
         else:
@@ -216,7 +232,7 @@ def start_ulysses_exchange(tensor: Tensor, group: ProcessGroup, *, reverse: bool
     layout = tensor.movedim(0, 2)
     scatter, gather = (0, 1) if reverse else (1, 0)
     wait = _all_to_all_single(
-        layout, scatter, gather, group, async_op=True, wait_observer=_ulysses_wait_observer.get()
+        layout, scatter, gather, group, async_op=True, wait_observer=_current_ulysses_wait_observer()
     )
     return lambda: wait().movedim(2, 0)
 

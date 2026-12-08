@@ -21,6 +21,7 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
   --ib-rails N|all     Use all or the first N active InfiniBand ports on each node for NCCL and NVSHMEM.
   --calibrate-link ib  Measure effective cross-node InfiniBand bandwidth in place of training.
   --profile-boundary   Profile bs=1 vs bs=2 step runtimes to calibrate long_boundary and R(s).
+  --qfirst-ablation    Run operator-level Q-First vs. KV-First forward/backward ablation.
   --out-dir DIR        Logs and JSON results. Default: result/single in the checkout.
   --python PATH        Python executable in the training environment on both nodes.
   -h, --help           Show this help.
@@ -61,6 +62,7 @@ peer=
 ib_rails=
 calibrate_link=
 profile_boundary=0
+qfirst_ablation=0
 while (($#)); do
     case "$1" in
         --master-addr|--peer|--node-rank|--nodes|--gpus-per-node|--master-port|--modes|--out-dir|--ib-rails|--calibrate-link|--python|--nvshmem-symmetric-size)
@@ -83,6 +85,7 @@ while (($#)); do
             ;;
         --single-cross-node-group) single_cross_node_group=1; shift ;;
         --profile-boundary) profile_boundary=1; shift ;;
+        --qfirst-ablation) qfirst_ablation=1; shift ;;
         --) shift; break ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown launcher option $1. Put training overrides after --." ;;
@@ -113,7 +116,7 @@ else
     master_addr=${master_addr:-127.0.0.1}
 fi
 if [[ -z $modes ]]; then
-    if ((profile_boundary)) || [[ -n $calibrate_link ]]; then
+    if ((profile_boundary || qfirst_ablation)) || [[ -n $calibrate_link ]]; then
         modes=baseline
     else
         modes=$("$python_bin" -c '
@@ -154,6 +157,11 @@ fi
 if ((profile_boundary)); then
     [[ -z $calibrate_link ]] || fail "Cannot combine --profile-boundary and --calibrate-link."
     fabric_options+=(--profile-boundary)
+fi
+if ((qfirst_ablation)); then
+    [[ -z $calibrate_link && $profile_boundary -eq 0 ]] ||
+        fail "Cannot combine --qfirst-ablation with --calibrate-link or --profile-boundary."
+    fabric_options+=(--qfirst-ablation)
 fi
 
 mkdir -p -- "$out_dir"
@@ -205,6 +213,27 @@ if ((profile_boundary)); then
         --profile.output "$out_dir/anchor_profile.json" --profile.plot "$out_dir/anchor_profile.png" \
         --train.checkpoint.output_dir "$out_dir/runargs/profile" \
         "${topology[@]}" "${overrides[@]}" 2>&1 | tee -- "$out_dir/anchor_profile.node$node_rank.log"
+    if [[ -n $peer ]]; then wait "$peer_pid"; trap - EXIT; fi
+    exit 0
+fi
+if ((qfirst_ablation)); then
+    printf 'Node %s running operator-level Q-First vs KV-First ablation\n' "$node_rank"
+    "$python_bin" -m torch.distributed.run --nnodes="$nodes" --nproc-per-node="$gpus" \
+        --rdzv-backend=static --node-rank="$node_rank" --master-addr="$master_addr" \
+        --master-port="$master_port" --rdzv-conf=timeout=90 \
+        --no-python /bin/bash -c '
+            if ((MEMDUAL_REORDER_RANKS)); then
+                half=$((LOCAL_WORLD_SIZE / 2))
+                export RANK=$(( (LOCAL_RANK / half) * LOCAL_WORLD_SIZE + GROUP_RANK * half + LOCAL_RANK % half ))
+            fi
+            exec "$@"
+        ' _ "$python_bin" "$script_dir/benchmark_qfirst_ablation.py" \
+        --default-config "$config" \
+        --dp-size "${dp_replicas:-1}" \
+        --output "$out_dir/qfirst_vs_kvfirst.json" \
+        --csv "$out_dir/qfirst_vs_kvfirst.csv" \
+        --plot "$out_dir/qfirst_vs_kvfirst.png" \
+        "${overrides[@]}" 2>&1 | tee -- "$out_dir/qfirst_ablation.node$node_rank.log"
     if [[ -n $peer ]]; then wait "$peer_pid"; trap - EXIT; fi
     exit 0
 fi

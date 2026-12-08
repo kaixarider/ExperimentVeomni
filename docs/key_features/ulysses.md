@@ -864,6 +864,14 @@ fixed-length and trace-derived runs.
 - Fixed-length workloads use the four durations in MemDual Table 1
   (14, 21, 28, and 35 seconds), each at 25 FPS. Use `--kvf-seconds 14 21`
   to run a subset.
+- Operator-level Q-First vs. KV-First ablation (`scripts/profile/benchmark_qfirst_ablation.py`,
+  launched automatically via `run_memdual.sh --qfirst-ablation` into `result/qfirst_ablation/`)
+  benchmarks a full Wan self-attention layer across Forward and Backward passes for
+  Standard Ulysses, Async-Ulysses, Q-First (`Q_First_RingKV`, `Q_First_SaveAllKV`,
+  `Q_First_NVSHMEM_QO`), and KV-First (`KV_First_NCCL`, `KV_First_NVSHMEM` across `P_blk`),
+  writing `qfirst_vs_kvfirst.{json,csv,png}` and logging quantitative mechanistic tables
+  directly to `node0_master.log`. Use `--qfirst-only` to run only this ablation or
+  `--skip-qfirst-ablation` to omit it.
 - Trace-derived workloads use the duration boundaries from the paper's
   three-dataset analysis. Short is below 5 seconds, medium is 5 through
   20 seconds, and long is above 20 seconds. The launcher samples uniformly

@@ -9,6 +9,8 @@
 #
 # Optional extra flags are forwarded directly to run_memdual_matrix.py, e.g.:
 #   bash scripts/profile/run_node0_all.sh --trace-only --trace-ratios 1:0:49
+#   bash scripts/profile/run_node0_all.sh --qfirst-only
+#   bash scripts/profile/run_node0_all.sh --skip-qfirst-ablation
 #   bash scripts/profile/run_node0_all.sh --dry-run
 #   bash scripts/profile/run_node0_all.sh --skip-bandwidth
 #   bash scripts/profile/run_node0_all.sh --bandwidth-only
@@ -44,21 +46,21 @@ fail() {
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-    sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 
-trace_only=0
+no_datasets=0
 is_dry_run=0
 for arg in "$@"; do
     [[ $arg == --dry-run ]] && is_dry_run=1
-    [[ $arg == --trace-only ]] && trace_only=1
+    [[ $arg == --trace-only || $arg == --qfirst-only || $arg == --bandwidth-only ]] && no_datasets=1
 done
 
 [[ -n $PYTHON_BIN && -x $PYTHON_BIN ]] || fail "Python executable not found. Activate your conda/venv environment or set PYTHON_BIN=/path/to/python."
 [[ -e $T2V_MODEL ]] || fail "T2V_MODEL path does not exist: $T2V_MODEL (edit scripts/profile/run_node0_all.sh or export T2V_MODEL=...)"
 [[ -e $TI2V_MODEL ]] || fail "TI2V_MODEL path does not exist: $TI2V_MODEL (edit scripts/profile/run_node0_all.sh or export TI2V_MODEL=...)"
-if ((!trace_only)); then
+if ((!no_datasets)); then
     [[ -e $PANDA_META ]] || fail "PANDA_META path does not exist: $PANDA_META"
     [[ -e $WEBVID_META ]] || fail "WEBVID_META path does not exist: $WEBVID_META"
     [[ -e $MIRA_META ]] || fail "MIRA_META path does not exist: $MIRA_META"
@@ -109,7 +111,7 @@ run_all() {
         --nvshmem-symmetric-size "$NVSHMEM_SYMMETRIC_SIZE"
         --out-dir "$OUT_DIR"
     )
-    if ((!trace_only)); then
+    if ((!no_datasets)); then
         cmd+=(--datasets "$PANDA_META" "$WEBVID_META" "$MIRA_META" --short-skew-sweep)
     fi
     [[ -n $MASTER_ADDR ]] && cmd+=(--master-addr "$MASTER_ADDR")

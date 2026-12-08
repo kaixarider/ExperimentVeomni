@@ -210,6 +210,17 @@ def parse_args():
         action="store_true",
         help="Skip the additional two-node KVF pairs at CP 10 (T2V) and CP 12 (TI2V).",
     )
+    qfirst = parser.add_mutually_exclusive_group()
+    qfirst.add_argument(
+        "--skip-qfirst-ablation",
+        action="store_true",
+        help="Skip the operator-level Q-First vs. KV-First forward/backward ablation.",
+    )
+    qfirst.add_argument(
+        "--qfirst-only",
+        action="store_true",
+        help="Run only the operator-level Q-First vs. KV-First forward/backward ablation.",
+    )
     parser.add_argument(
         "--short-skew-sweep",
         action="store_true",
@@ -261,13 +272,20 @@ def parse_args():
         "--bandwidth-repeats", type=int, default=3, help="Independent runs per accepted bandwidth point (default: 3)."
     )
     args = parser.parse_args()
+    if args.qfirst_only:
+        if args.trace_only or args.bandwidth_only:
+            parser.error("--qfirst-only cannot be combined with --trace-only or --bandwidth-only.")
+        args.skip_bandwidth = True
     if args.trace_only:
         if args.bandwidth_only:
             parser.error("--trace-only and --bandwidth-only select different experiments.")
         args.skip_bandwidth = True
         args.skip_kvf_block_ablation = True
+        args.skip_qfirst_ablation = True
         args.skip_extra_kvf_cp = True
         args.kvf_seconds = []
+    if args.bandwidth_only:
+        args.skip_qfirst_ablation = True
     if args.bandwidth_repeats < 1:
         parser.error("--bandwidth-repeats must be positive.")
     if args.boundary_candidates < 1 or not (0.0 < args.boundary_tolerance < 0.5):
@@ -281,7 +299,9 @@ def parse_args():
     args.kvf_block_candidates = sorted(set(args.kvf_block_candidates))
     if args.kvf_ablation_steps < 1:
         parser.error("--kvf-ablation-steps must be positive.")
-    if not args.bandwidth_only and not (args.t2v_model and args.ti2v_model and (args.datasets or args.trace_only)):
+    if not args.bandwidth_only and not (
+        args.t2v_model and args.ti2v_model and (args.datasets or args.trace_only or args.qfirst_only)
+    ):
         parser.error("Provide both model paths and, for metadata workloads, --datasets.")
     if args.steps < 0 or args.warmup_steps < 0:
         parser.error("Step counts must be nonnegative. Use --steps 0 to measure a full epoch.")
@@ -940,6 +960,65 @@ def select_kvf_query_blocks(args, models, ulysses_size, calibrations):
     return per_duration, per_model
 
 
+def run_qfirst_ablation(args, models, ulysses_size, kvf_by_duration, kvf_by_model):
+    """Run the operator-level Q-First vs. KV-First forward/backward ablation on both Wan models."""
+    if args.skip_qfirst_ablation and not args.qfirst_only:
+        return
+
+    durations = list(args.kvf_seconds) if args.kvf_seconds else list(KVF_SECONDS)
+    kvf_blocks = sorted({4, 6, 8, *kvf_by_model.values(), *kvf_by_duration.values()})
+    models_by_kind = {model.kind: model for model in models}
+
+    ablation_dir = args.out_dir / "qfirst_ablation"
+    ablation_dir.mkdir(parents=True, exist_ok=True)
+    anchor_cfg = write_config(
+        args,
+        models[0],
+        "../qfirst_ablation",
+        ulysses_size,
+        seconds=durations[0],
+        kvf_query_blocks=kvf_blocks[0],
+    )
+    anchor_cfg = anchor_cfg.resolve()
+
+    if args.dry_run:
+        print(
+            f"qfirst_ablation: benchmark operator-level Standard / Async / Q-First (RingKV, SaveAllKV, NVSHMEM) / "
+            f"KV-First (NCCL & NVSHMEM, P_blk={kvf_blocks}) on T2V & TI2V across {durations}s at CP={ulysses_size} "
+            f"-> {ablation_dir.relative_to(args.out_dir)}/qfirst_vs_kvfirst.{{json,csv,png}}"
+        )
+        return
+
+    warmup_steps = max(3, min(args.warmup_steps, 5))
+    timed_steps = max(5, min(args.steps if args.steps > 0 else 15, 15))
+    options = [
+        "--qfirst-ablation",
+        "--",
+        "--ulysses-size",
+        str(ulysses_size),
+        "--t2v-model",
+        str(models_by_kind["t2v"].pipeline),
+        "--ti2v-model",
+        str(models_by_kind["ti2v"].pipeline),
+        "--durations",
+        *(str(sec) for sec in durations),
+        "--kvf-blocks",
+        *(str(blk) for blk in kvf_blocks),
+        "--kvf-backend",
+        args.kvf_backend,
+        "--warmup-steps",
+        str(warmup_steps),
+        "--steps",
+        str(timed_steps),
+    ]
+    if args.synthetic_latent_height is not None:
+        options.extend(("--latent-height", str(args.synthetic_latent_height)))
+    if args.synthetic_latent_width is not None:
+        options.extend(("--latent-width", str(args.synthetic_latent_width)))
+
+    launch_configs(args, [(anchor_cfg, ("kvf",), ulysses_size, 2)], args.out_dir, tuple(options))
+
+
 def compute_physical_fixed_targets(
     args,
     model: WanModel,
@@ -1106,7 +1185,7 @@ def main():
         )
         if not fabrics:
             return
-    if not (args.t2v_model and args.ti2v_model and (args.datasets or args.trace_only)):
+    if not (args.t2v_model and args.ti2v_model and (args.datasets or args.trace_only or args.qfirst_only)):
         raise ValueError("Provide both model paths and, for metadata workloads, --datasets.")
     if args.nodes == 2 and not args.master_addr and not args.dry_run:
         raise ValueError("Set --master-addr to the reachable address of node 0.")
@@ -1118,9 +1197,20 @@ def main():
         load_model("t2v", args.t2v_model, ulysses_size, args.extra_kvf_cp.get("t2v")),
         load_model("ti2v", args.ti2v_model, ulysses_size, args.extra_kvf_cp.get("ti2v")),
     ]
+    if args.qfirst_only:
+        default_blk = args.kvf_query_blocks if args.kvf_query_blocks is not None else 4
+        run_qfirst_ablation(
+            args,
+            models,
+            ulysses_size,
+            {(m.kind, sec): default_blk for m in models for sec in (args.kvf_seconds or KVF_SECONDS)},
+            {m.kind: default_blk for m in models},
+        )
+        return
     metadata = None if args.trace_only else load_metadata_mix(args, models)
     calibrations = profile_model_boundaries(args, models, ulysses_size)
     kvf_by_duration, kvf_by_model = select_kvf_query_blocks(args, models, ulysses_size, calibrations)
+    run_qfirst_ablation(args, models, ulysses_size, kvf_by_duration, kvf_by_model)
     configs = []
     for model in models:
         calibration = calibrations[model.kind]
