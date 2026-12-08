@@ -23,6 +23,7 @@ from scripts.profile.benchmark_memdual import (
 )
 from scripts.profile.run_memdual_matrix import REFERENCE_GPU
 from veomni.arguments import parse_args
+from veomni.distributed.offloading import _reset_training_state
 from veomni.ops.kernels.attention.kvf import active_wan_flash_kernel_name
 
 
@@ -218,6 +219,25 @@ def _measure_point(trainer, frames: int, batch_size: int, warmup_steps: int, ste
     return step_times_ms
 
 
+def _recover_trainer_after_oom(trainer) -> None:
+    """Reset FSDP2 state, drop partial grads/activations, and reclaim CUDA cache after an OOM."""
+    model = getattr(trainer.base.model, "model", None)
+    if model is not None:
+        _reset_training_state(model)
+        reshard = getattr(model, "reshard", None)
+        if callable(reshard):
+            try:
+                reshard()
+            except Exception:
+                pass
+        model.zero_grad(set_to_none=True)
+    optimizer = getattr(trainer.base.model, "optimizer", None)
+    if optimizer is not None:
+        optimizer.zero_grad(set_to_none=True)
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
 def plot_boundary_profile(profile: dict, output_path: Path) -> None:
     try:
         import matplotlib
@@ -317,7 +337,16 @@ def run_boundary_profile(args: BoundaryProfileArguments) -> dict:
         points = []
         for frames in probe_frames:
             tokens = (frames // pt) * spatial_tokens
-            bs1_trials = _measure_point(trainer, frames, 1, prof.warmup_steps, prof.steps)
+            try:
+                bs1_trials = _measure_point(trainer, frames, 1, prof.warmup_steps, prof.steps)
+            except torch.cuda.OutOfMemoryError:
+                _recover_trainer_after_oom(trainer)
+                if dist.get_rank() == 0:
+                    print(
+                        f"Boundary probe frames={frames} tokens={tokens}: bs1 hit CUDA OOM; capping profile early.",
+                        flush=True,
+                    )
+                break
             bs1_med = median(bs1_trials)
             row = {
                 "latent_frames": frames,
@@ -339,8 +368,7 @@ def run_boundary_profile(args: BoundaryProfileArguments) -> dict:
                     row["bs2_median_ms"] = bs2_med
                     row["ratio_bs2_over_2bs1"] = bs2_med / (2.0 * bs1_med)
                 except torch.cuda.OutOfMemoryError:
-                    gc.collect()
-                    torch.cuda.empty_cache()
+                    _recover_trainer_after_oom(trainer)
                     row["bs2_oom"] = True
             points.append(row)
             if dist.get_rank() == 0:

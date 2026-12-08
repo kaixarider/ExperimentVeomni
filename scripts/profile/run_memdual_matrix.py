@@ -643,6 +643,9 @@ def write_config(
                 "rotary_pos_emb_implementation": "eager",
                 "rms_norm_implementation": "eager",
             },
+            "optimizer": {
+                "state_offload": "cpu" if model.kind == "t2v" else "none",
+            },
             "accelerator": {
                 "init_device": "meta",
                 "ulysses_size": ulysses_size,
@@ -731,6 +734,14 @@ def profile_model_boundaries(args, models, ulysses_size):
             ),
         )
         result_file = cfg.parent / f"anchor_profile.node{args.node_rank}.json"
+        if not result_file.is_file():
+            print(
+                f"[OOM-GUARD] {model.kind}/anchor_profile did not produce {result_file}; "
+                "falling back to analytical ceil(reference_length / 2) boundary so matrix continues.",
+                flush=True,
+            )
+            calibrations[model.kind] = None
+            continue
         metrics = json.loads(result_file.read_text())
         calibrations[model.kind] = (int(metrics["long_boundary"]), list(metrics["runtime_coefficients"]))
     args.master_port = base_port + len(probe_cases)
@@ -785,7 +796,7 @@ def plot_kvf_block_ablation(summary: dict, output_path: Path) -> None:
     labels = [f"{s}s" for s in durations]
     candidates = summary["candidate_blocks"]
 
-    fig, (ax_e2e, ax_wait) = plt.subplots(1, 2, figsize=(12, 4.5), layout="constrained")
+    fig, (ax_e2e, ax_comp, ax_wait) = plt.subplots(1, 3, figsize=(16, 4.6), layout="constrained")
     std_norm = []
     async_norm = []
     for sec in durations:
@@ -798,27 +809,126 @@ def plot_kvf_block_ablation(summary: dict, output_path: Path) -> None:
     ax_e2e.plot(labels, async_norm, "s--", label="Async Ulysses")
     for blocks in candidates:
         e2e_vals = []
+        comp_vals = []
         wait_vals = []
         xs = []
         for sec, lbl in zip(durations, labels, strict=True):
-            entry = summary["durations"][str(sec)]["blocks"].get(str(blocks))
+            dur_row = summary["durations"][str(sec)]
+            entry = dur_row["blocks"].get(str(blocks))
             if entry is None:
                 continue
             xs.append(lbl)
-            e2e_vals.append(entry["e2e_ms_per_step"] / summary["durations"][str(sec)]["standard_ms_per_step"])
-            wait_vals.append(entry["exposed_wait_max_ms_per_step"])
+            e2e_vals.append(entry["e2e_ms_per_step"] / dur_row["standard_ms_per_step"])
+            wait_vals.append(entry["exposed_wait_max_ms_per_step"] or 0.0)
+            std_comp = dur_row.get("standard_compute_ms_per_step")
+            eff_comp = entry.get("effective_compute_ms_per_step")
+            comp_vals.append((eff_comp / std_comp) if (eff_comp and std_comp and std_comp > 0) else 1.0)
         if xs:
-            ax_e2e.plot(xs, e2e_vals, "o-", label=f"KVF Q-blocks={blocks}")
-            ax_wait.plot(xs, wait_vals, "o-", label=f"KVF Q-blocks={blocks}")
+            ax_e2e.plot(xs, e2e_vals, "o-", label=f"P_blk={blocks}")
+            ax_comp.plot(xs, comp_vals, "o-", label=f"P_blk={blocks}")
+            ax_wait.plot(xs, wait_vals, "o-", label=f"P_blk={blocks}")
 
-    ax_e2e.set(xlabel="Video duration", ylabel="Normalized step time (Standard = 1.0)", title="E2E Step Time vs Q-Blocks")
-    ax_e2e.legend(fontsize="small")
-    ax_wait.set(xlabel="Video duration", ylabel="Max exposed wait (ms/step)", title="Exposed Communication Wait vs Q-Blocks")
-    ax_wait.legend(fontsize="small")
-    fig.suptitle(f"{summary['model']} KVF Q-Block Ablation (selected model winner = {summary['model_winner']})")
+    ax_comp.axhline(1.0, color="k", linestyle="--", linewidth=1.0, label="Full-Q Compute (Std)")
+    ax_e2e.set(xlabel="Video duration", ylabel="Normalized step time (Std = 1.0)", title="E2E Step Time vs P_blk")
+    ax_e2e.legend(fontsize="x-small")
+    ax_comp.set(
+        xlabel="Video duration",
+        ylabel="Normalized compute time (Full-Q = 1.0)",
+        title="FlashAttention Q-Split Compute Cost",
+    )
+    ax_comp.legend(fontsize="x-small")
+    ax_wait.set(
+        xlabel="Video duration",
+        ylabel="Max exposed comm wait (ms/step)",
+        title="Exposed Tail/Wait Comm vs P_blk",
+    )
+    ax_wait.legend(fontsize="x-small")
+    fig.suptitle(
+        f"{summary['model']} KVF P_blk Compute–Communication Tradeoff (selected model winner = {summary['model_winner']})"
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=160)
     plt.close(fig)
+
+
+def _write_and_log_kvf_tradeoff(summary: dict, csv_path: Path) -> None:
+    """Write flat CSV and print a clear P_blk FlashAttention vs. Comm tradeoff table to master log."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    fields = [
+        "model",
+        "cp",
+        "duration_s",
+        "seq_tokens",
+        "p_blk",
+        "q_rows_per_block",
+        "e2e_ms_per_step",
+        "effective_compute_ms_per_step",
+        "exposed_comm_wait_ms_per_step",
+        "compute_overhead_vs_full_q_pct",
+        "comm_hiding_ratio",
+        "is_duration_winner",
+    ]
+    line = "=" * 118
+    dash = "-" * 118
+    print(f"\n{line}")
+    print(
+        f"[KVF P_blk TUNING & TRADEOFF REPORT] model={summary['model']} | CP={summary['cp']} | "
+        f"model_winner P_blk={summary['model_winner']} | per_duration_winners={summary['per_duration_winners']}"
+    )
+    print(line)
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for sec_str, drow in summary["durations"].items():
+            std_ms = drow["standard_ms_per_step"]
+            std_comm = drow.get("standard_ulysses_comm_ms_per_step")
+            std_comp = drow.get("standard_compute_ms_per_step")
+            async_ms = drow["async_ms_per_step"]
+            toks = drow.get("seq_tokens", 0)
+            winner_b = drow["winner_kvf_query_blocks"]
+            print(
+                f"  Duration {sec_str}s (L={toks:,} tokens) | Standard: total={std_ms:.2f}ms "
+                f"(compute={std_comp or 0.0:.2f}ms, comm={std_comm or 0.0:.2f}ms) | Async: total={async_ms:.2f}ms"
+            )
+            print(f"  {dash[2:]}")
+            print(
+                f"  {'P_blk':>5s} | {'Q_rows/blk':>10s} | {'Total (ms)':>10s} | {'Compute (ms)':>12s} | "
+                f"{'Exp.Comm (ms)':>13s} | {'FA Overhead':>11s} | {'Comm Hidden':>11s} | {'Choice':>8s}"
+            )
+            print(f"  {dash[2:]}")
+            for b_str, brow in drow["blocks"].items():
+                is_win = int(b_str) == winner_b
+                comp_ms = brow.get("effective_compute_ms_per_step")
+                wait_ms = brow.get("exposed_wait_max_ms_per_step")
+                ovh_pct = brow.get("compute_overhead_vs_full_q_pct")
+                hid = brow.get("comm_hiding_ratio")
+                q_rows = brow.get("q_rows_per_block", 0)
+                print(
+                    f"  {b_str:>5s} | {q_rows:10,d} | {brow['e2e_ms_per_step']:10.2f} | "
+                    f"{(comp_ms if comp_ms is not None else 0.0):12.2f} | "
+                    f"{(wait_ms if wait_ms is not None else 0.0):13.2f} | "
+                    f"{(f'{ovh_pct:+.2f}%' if ovh_pct is not None else 'n/a'):>11s} | "
+                    f"{(f'{100.0 * hid:.1f}%' if hid is not None else 'n/a'):>11s} | "
+                    f"{('*WINNER*' if is_win else ''):>8s}"
+                )
+                writer.writerow(
+                    {
+                        "model": summary["model"],
+                        "cp": summary["cp"],
+                        "duration_s": sec_str,
+                        "seq_tokens": toks,
+                        "p_blk": int(b_str),
+                        "q_rows_per_block": q_rows,
+                        "e2e_ms_per_step": brow["e2e_ms_per_step"],
+                        "effective_compute_ms_per_step": comp_ms,
+                        "exposed_comm_wait_ms_per_step": wait_ms,
+                        "compute_overhead_vs_full_q_pct": ovh_pct,
+                        "comm_hiding_ratio": hid,
+                        "is_duration_winner": is_win,
+                    }
+                )
+            print(f"  {dash[2:]}")
+    print(f"{line}\n", flush=True)
 
 
 def select_kvf_query_blocks(args, models, ulysses_size, calibrations):
@@ -898,41 +1008,80 @@ def select_kvf_query_blocks(args, models, ulysses_size, calibrations):
         norm_scores = defaultdict(list)
         duration_records = {}
         for sec in args.kvf_seconds:
+            _, seq_tokens = synthetic_workload(args, model, seconds=sec, trace_ratio=None, metadata_frames=None)
             ref_dir = ref_index[model.kind, sec]
-            std_metrics = json.loads((ref_dir / f"baseline-sync.node{args.node_rank}.json").read_text())
-            async_metrics = json.loads((ref_dir / f"baseline.node{args.node_rank}.json").read_text())
+            std_file = ref_dir / f"baseline-sync.node{args.node_rank}.json"
+            async_file = ref_dir / f"baseline.node{args.node_rank}.json"
+            if not (std_file.is_file() and async_file.is_file()):
+                print(
+                    f"[OOM-GUARD] {model.kind}/kvf_block_ablation/{sec}s missing reference JSON; "
+                    f"defaulting {sec}s winner to {feasible[0]}.",
+                    flush=True,
+                )
+                per_duration[model.kind, sec] = feasible[0]
+                continue
+            std_metrics = json.loads(std_file.read_text())
+            async_metrics = json.loads(async_file.read_text())
             std_ms = std_metrics["e2e_ms_per_step"]
             async_ms = async_metrics["e2e_ms_per_step"]
             std_comm = (std_metrics.get("ulysses_comm_ms_per_step") or {}).get("max_across_ranks")
+            std_compute = (std_ms - std_comm) if (std_comm is not None and std_ms > std_comm) else None
             block_entries = {}
             for blocks in feasible:
                 blk_dir = case_index[model.kind, sec][blocks]
-                metrics = json.loads((blk_dir / f"kvf.node{args.node_rank}.json").read_text())
+                blk_file = blk_dir / f"kvf.node{args.node_rank}.json"
+                if not blk_file.is_file():
+                    print(
+                        f"[OOM-GUARD] Skipping failed KVF block candidate {blocks} at {model.kind}/{sec}s.",
+                        flush=True,
+                    )
+                    continue
+                metrics = json.loads(blk_file.read_text())
                 waits = metrics.get("kvf_exposed_wait_ms_per_step") or {}
                 kvf_ms = metrics["e2e_ms_per_step"]
+                wait_max = waits.get("max_across_ranks")
+                eff_compute = (kvf_ms - wait_max) if (wait_max is not None and kvf_ms > wait_max) else None
+                comp_ovh_pct = (
+                    round(100.0 * (eff_compute - std_compute) / std_compute, 3)
+                    if (eff_compute is not None and std_compute is not None and std_compute > 0)
+                    else None
+                )
                 hiding = ((std_ms - kvf_ms) / std_comm) if std_comm and std_comm > 0 else None
                 block_entries[blocks] = {
+                    "q_rows_per_block": math.ceil(seq_tokens / blocks),
                     "e2e_ms_per_step": kvf_ms,
+                    "effective_compute_ms_per_step": round(eff_compute, 3) if eff_compute is not None else None,
+                    "compute_overhead_vs_full_q_pct": comp_ovh_pct,
                     "samples_per_second": metrics["samples_per_second"],
                     "exposed_wait_mean_ms_per_step": waits.get("mean_across_ranks"),
-                    "exposed_wait_max_ms_per_step": waits.get("max_across_ranks"),
+                    "exposed_wait_max_ms_per_step": wait_max,
                     "comm_hiding_ratio": hiding,
                 }
-            winner = min(feasible, key=lambda b: block_entries[b]["e2e_ms_per_step"])
+            if not block_entries:
+                per_duration[model.kind, sec] = feasible[0]
+                continue
+            winner = min(block_entries, key=lambda b: block_entries[b]["e2e_ms_per_step"])
             best_ms = block_entries[winner]["e2e_ms_per_step"]
             per_duration[model.kind, sec] = winner
-            for blocks in feasible:
-                norm_scores[blocks].append(block_entries[blocks]["e2e_ms_per_step"] / best_ms)
+            for blocks, entry in block_entries.items():
+                norm_scores[blocks].append(entry["e2e_ms_per_step"] / best_ms)
             duration_records[str(sec)] = {
+                "seq_tokens": seq_tokens,
                 "winner_kvf_query_blocks": winner,
                 "standard_ms_per_step": std_ms,
                 "standard_ulysses_comm_ms_per_step": std_comm,
+                "standard_compute_ms_per_step": round(std_compute, 3) if std_compute is not None else None,
                 "async_ms_per_step": async_ms,
                 "async_comm_hiding_ratio": ((std_ms - async_ms) / std_comm) if std_comm and std_comm > 0 else None,
                 "winner_kvf_comm_hiding_ratio": block_entries[winner]["comm_hiding_ratio"],
                 "blocks": {str(b): row for b, row in block_entries.items()},
             }
-        model_winner = min(feasible, key=lambda b: sum(norm_scores[b]) / len(norm_scores[b]))
+        scored_blocks = [b for b in feasible if norm_scores[b]]
+        model_winner = (
+            min(scored_blocks, key=lambda b: sum(norm_scores[b]) / len(norm_scores[b]))
+            if scored_blocks
+            else feasible[0]
+        )
         per_model[model.kind] = model_winner
         if args.node_rank == 0:
             ablation_dir = args.out_dir / model.kind / "kvf_block_ablation"
@@ -946,11 +1095,14 @@ def select_kvf_query_blocks(args, models, ulysses_size, calibrations):
                 "ablation_warmup_steps": ablation_warmup,
                 "ablation_steps": ablation_steps,
                 "per_duration_winners": {str(sec): per_duration[model.kind, sec] for sec in args.kvf_seconds},
-                "mean_normalized_step_time": {str(b): sum(norm_scores[b]) / len(norm_scores[b]) for b in feasible},
+                "mean_normalized_step_time": {
+                str(b): sum(norm_scores[b]) / len(norm_scores[b]) for b in feasible if norm_scores[b]
+            },
                 "model_winner": model_winner,
                 "durations": duration_records,
             }
             (ablation_dir / "ablation_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            _write_and_log_kvf_tradeoff(summary, ablation_dir / "kvf_block_tradeoff.csv")
             plot_kvf_block_ablation(summary, ablation_dir / "kvf_block_ablation.png")
             print(
                 f"{model.kind}/kvf_block_ablation: selected per-duration winners {summary['per_duration_winners']} "
@@ -966,7 +1118,7 @@ def run_qfirst_ablation(args, models, ulysses_size, kvf_by_duration, kvf_by_mode
         return
 
     durations = list(args.kvf_seconds) if args.kvf_seconds else list(KVF_SECONDS)
-    kvf_blocks = sorted({4, 6, 8, *kvf_by_model.values(), *kvf_by_duration.values()})
+    kvf_blocks = sorted({*args.kvf_block_candidates, *kvf_by_model.values(), *kvf_by_duration.values()})
     models_by_kind = {model.kind: model for model in models}
 
     ablation_dir = args.out_dir / "qfirst_ablation"
@@ -1335,14 +1487,22 @@ def select_fixed_targets(args, configs):
         else:
             tuning_cases = [(path, ("baseline",), cp, dp) for path, _, cp, dp in cases]
             launch_configs(args, tuning_cases, tuning, ("--", "--benchmark.tune_fixed_target", "true"))
-            for path, _, _, _ in cases:
+            valid_case_indices = []
+            for case_idx, (path, _, _, _) in enumerate(cases):
                 result_path = tuning / path.parent.relative_to(args.out_dir) / f"baseline.node{args.node_rank}.json"
+                if not result_path.is_file():
+                    print(
+                        f"[OOM-GUARD] Skipping failed fixed-target tuning candidate {result_path}.",
+                        flush=True,
+                    )
+                    continue
                 metrics = json.loads(result_path.read_text())
                 if metrics.get("video_execution") != "varlen_concat":
                     raise ValueError(f"Expected varlen_concat execution for fixed-target tuning in {result_path}.")
                 elapsed = metrics["makespan_seconds"]
                 if not math.isfinite(elapsed) or elapsed <= 0 or metrics["samples"] < 1:
                     raise ValueError(f"Invalid fixed-target tuning measurement in {result_path}")
+                valid_case_indices.append(case_idx)
                 candidates.append(
                     dict(
                         budget=path.parent.name,
@@ -1352,10 +1512,17 @@ def select_fixed_targets(args, configs):
                         result=str(result_path.relative_to(args.out_dir)),
                     )
                 )
-            if len({(row["samples"], row["workload_digest"]) for row in candidates}) != 1:
-                raise ValueError(f"Fixed-target tuning did not cover the same videos for {workload}.")
-            best = min(range(len(cases)), key=lambda i: candidates[i]["seconds"])
-            winner = cases[best][0]
+            if not candidates:
+                print(
+                    f"[OOM-GUARD] No fixed-target candidate succeeded for {workload}; defaulting to {cases[0][0].parent.name}.",
+                    flush=True,
+                )
+                winner = cases[0][0]
+            else:
+                if len({(row["samples"], row["workload_digest"]) for row in candidates}) != 1:
+                    raise ValueError(f"Fixed-target tuning did not cover the same videos for {workload}.")
+                best_cand = min(range(len(candidates)), key=lambda i: candidates[i]["seconds"])
+                winner = cases[valid_case_indices[best_cand]][0]
         excluded.update(path for path, _, _, _ in cases if path != winner)
         if args.node_rank == 0 and not args.dry_run:
             fixed = json.loads(winner.read_text())["benchmark"]
@@ -1395,7 +1562,11 @@ def plot_packing_results(args, configs):
             label = {"baseline": "No packing", "bucketing": "Compute-Aware Bucketing"}.get(base, base)
             if fixed:
                 label = "Fixed Target" if trace else f"Fixed Target ({path.parent.name})"
-            row = json.loads((path.parent / f"{mode}.json").read_text())
+            mode_file = path.parent / f"{mode}.json"
+            if not mode_file.is_file():
+                print(f"[WARN] Skipping missing result {mode_file} during plotting.", flush=True)
+                continue
+            row = json.loads(mode_file.read_text())
             if "pack_digest" in row:
                 key = (path, base)
                 if pack_digests.setdefault(key, row["pack_digest"]) != row["pack_digest"]:
@@ -1414,23 +1585,28 @@ def plot_packing_results(args, configs):
         trace = skew or directory.name == "synthetic_trace"
         fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), layout="constrained")
         for label, mixtures in series.items():
-            seconds, normalized = [], []
+            seconds, normalized, valid_mixes = [], [], []
             for mix, row in mixtures.items():
+                if mix not in anchors:
+                    continue
                 anchor = anchors[mix]
                 expected_exec = "dense_rows" if label == "Compute-Aware Bucketing" else "varlen_concat"
                 if row.get("video_execution") != expected_exec or anchor.get("video_execution") != "varlen_concat":
                     raise ValueError(f"Regenerate {directory}/{mix} with matching video execution before plotting.")
                 if (row["workload_digest"], row["samples"]) != (anchor["workload_digest"], anchor["samples"]):
                     raise ValueError(f"{label} and Anchor measured different inputs for {directory}/{mix}.")
+                valid_mixes.append(mix)
                 seconds.append(row["makespan_seconds"])
                 normalized.append(seconds[-1] / anchor["makespan_seconds"])
+            if not valid_mixes:
+                continue
             for ax, values in zip(axes, (seconds, normalized)):
                 if skew:
-                    shorts = [int(mix.split("_S")[1]) for mix in mixtures]
+                    shorts = [int(mix.split("_S")[1]) for mix in valid_mixes]
                     percentages = [100 * n / (1 + n) for n in shorts]
                     ax.plot(percentages, values, "o-", label=label)
                 elif trace:
-                    ax.plot(list(mixtures), values, "o-", label=label)
+                    ax.plot(valid_mixes, values, "o-", label=label)
                 else:
                     ax.barh(label, values[0])
         for ax, unit in zip(axes, ("Makespan (s)", "Normalized makespan (Anchor = 1)")):
@@ -1449,7 +1625,47 @@ def plot_packing_results(args, configs):
         plt.close(fig)
 
 
+def _expected_mode_artifacts(directory: Path, modes: tuple[str, ...], node_rank: int, options: tuple) -> dict[str, Path]:
+    opts = tuple(str(o) for o in options)
+    if "--profile-boundary" in opts:
+        return {"anchor_profile": directory / f"anchor_profile.node{node_rank}.json"}
+    if "--qfirst-ablation" in opts:
+        return {"qfirst_ablation": directory / "qfirst_vs_kvfirst.json"}
+    is_node_tuning = "--benchmark.tune_fixed_target" in opts or "--benchmark.tune_kvf_blocks" in opts
+    suffix = f".node{node_rank}.json" if is_node_tuning else ".json"
+    return {mode: directory / f"{mode}{suffix}" for mode in modes}
+
+
+def _with_memory_saver_overrides(options: tuple) -> list[str]:
+    opts = [str(o) for o in options]
+    if "--qfirst-ablation" in opts:
+        # Fallback to lower symmetric-memory pressure / smaller wait probe if needed
+        return opts + ["--wait-probe-steps", "2"]
+    saver = [
+        "--model.optimizer.state_offload",
+        "cpu",
+        "--model.accelerator.offload_config.enable_activation",
+        "true",
+    ]
+    if "--" in opts:
+        return opts + saver
+    return opts + ["--", *saver]
+
+
+def _record_isolated_failure(out_dir: Path, entry: dict) -> None:
+    log_path = out_dir / "isolated_oom_or_failed_runs.json"
+    existing = []
+    if log_path.is_file():
+        try:
+            existing = json.loads(log_path.read_text())
+        except Exception:
+            existing = []
+    existing.append(entry)
+    log_path.write_text(json.dumps(existing, indent=2) + "\n")
+
+
 def launch_configs(args, configs, output, options=()):
+    is_calibrate = "--calibrate-link" in tuple(str(o) for o in options)
     port = args.master_port
     for config, modes, cp_size, dp_replicas in configs:
         directory = output / config.parent.relative_to(args.out_dir)
@@ -1468,34 +1684,80 @@ def launch_configs(args, configs, output, options=()):
         first_port, port = port, last_port + 1
         if args.dry_run:
             continue
-        command = [
-            "bash",
-            str(ROOT / "scripts/profile/run_memdual.sh"),
-            str(config),
-            "--nodes",
-            str(args.nodes),
-            "--gpus-per-node",
-            str(gpus_per_node),
-            "--node-rank",
-            str(args.node_rank),
-            "--master-port",
-            str(first_port),
-            "--python",
-            sys.executable,
-            "--out-dir",
-            str(directory),
-            "--modes",
-            modes_arg,
-        ]
-        if dp_replicas == 1:
-            command.append("--single-cross-node-group")
-        if args.master_addr:
-            command.extend(("--master-addr", args.master_addr))
-        if args.nvshmem_symmetric_size is not None:
-            command.extend(("--nvshmem-symmetric-size", args.nvshmem_symmetric_size))
-        if args.peer:
-            command.extend(("--peer", args.peer))
-        subprocess.run(command + list(options), check=True, cwd=ROOT)
+
+        def _build_cmd(run_modes: tuple[str, ...], base_port: int) -> list[str]:
+            cmd = [
+                "bash",
+                str(ROOT / "scripts/profile/run_memdual.sh"),
+                str(config),
+                "--nodes",
+                str(args.nodes),
+                "--gpus-per-node",
+                str(gpus_per_node),
+                "--node-rank",
+                str(args.node_rank),
+                "--master-port",
+                str(base_port),
+                "--python",
+                sys.executable,
+                "--out-dir",
+                str(directory),
+                "--modes",
+                ",".join(run_modes),
+            ]
+            if dp_replicas == 1:
+                cmd.append("--single-cross-node-group")
+            if args.master_addr:
+                cmd.extend(("--master-addr", args.master_addr))
+            if args.nvshmem_symmetric_size is not None:
+                cmd.extend(("--nvshmem-symmetric-size", args.nvshmem_symmetric_size))
+            if args.peer:
+                cmd.extend(("--peer", args.peer))
+            return cmd
+
+        if is_calibrate:
+            subprocess.run(_build_cmd(tuple(modes), first_port) + list(options), check=True, cwd=ROOT)
+            continue
+
+        proc = subprocess.run(_build_cmd(tuple(modes), first_port) + list(options), check=False, cwd=ROOT)
+        expected = _expected_mode_artifacts(directory, tuple(modes), args.node_rank, options)
+        is_node_local_out = any(str(p).endswith(f".node{args.node_rank}.json") for p in expected.values())
+        check_files = args.node_rank == 0 or is_node_local_out
+        missing = [m for m, artifact in expected.items() if not artifact.is_file()] if check_files else []
+        if proc.returncode == 0 and not missing:
+            continue
+
+        # Retry the entire comparison tuple under identical memory-saver flags so all
+        # compared modes share the exact same runtime configuration and both nodes stay in lockstep.
+        retry_modes = tuple(modes)
+        retry_opts = _with_memory_saver_overrides(options)
+        print(
+            f"[OOM-RECOVERY] {config.parent.relative_to(args.out_dir)} had unfinished mode(s) {missing or list(retry_modes)} "
+            f"(exit={proc.returncode}); automatically retrying full comparison group {list(retry_modes)} "
+            f"with CPU optimizer-state & activation offload for strict fairness...",
+            flush=True,
+        )
+        retry_proc = subprocess.run(_build_cmd(retry_modes, first_port) + retry_opts, check=False, cwd=ROOT)
+        still_missing = [m for m, artifact in expected.items() if not artifact.is_file()] if check_files else []
+        if retry_proc.returncode != 0 or still_missing:
+            print(
+                f"[OOM-GUARD] Isolated persistent failure on {config.parent.relative_to(args.out_dir)} "
+                f"modes={still_missing or list(retry_modes)} (retry_exit={retry_proc.returncode}); "
+                "recorded to isolated_oom_or_failed_runs.json and continuing experiment suite.",
+                flush=True,
+            )
+            _record_isolated_failure(
+                args.out_dir,
+                {
+                    "workload": str(config.parent.relative_to(args.out_dir)),
+                    "directory": str(directory),
+                    "failed_modes": still_missing or list(retry_modes),
+                    "cp": cp_size,
+                    "dp": dp_replicas,
+                    "initial_exit_code": proc.returncode,
+                    "retry_exit_code": retry_proc.returncode,
+                },
+            )
 
 
 if __name__ == "__main__":

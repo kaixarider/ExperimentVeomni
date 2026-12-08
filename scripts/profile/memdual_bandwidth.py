@@ -530,7 +530,14 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                         for config, modes, _, _ in cases:
                             workload = config.parent.relative_to(args.out_dir)
                             for mode in modes:
-                                result = json.loads((directory / workload / f"{mode}.json").read_text())
+                                result_file = directory / workload / f"{mode}.json"
+                                if not result_file.is_file():
+                                    print(
+                                        f"[WARN] Skipping missing bandwidth result {result_file} (isolated OOM/failure).",
+                                        flush=True,
+                                    )
+                                    continue
+                                result = json.loads(result_file.read_text())
                                 expected_exec = (
                                     "dense_rows" if mode.partition("-")[0] == "bucketing" else "varlen_concat"
                                 )

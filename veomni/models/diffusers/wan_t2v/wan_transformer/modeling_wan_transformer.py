@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import copy
+import os
 from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import accumulate
 from types import SimpleNamespace
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from diffusers import WanTransformer3DModel as _WanTransformer3DModel
 from diffusers.models.transformers.transformer_wan import (
     WanAttention,
     WanAttnProcessor,
+    WanTransformerBlock,
     _get_added_kv_projections,
     _get_qkv_projections,
 )
@@ -70,6 +73,9 @@ class _PackedVideoLayout:
     valid_local_q: int
     cu_context_k: torch.Tensor
     max_context_k: int
+    local_sample_ids: torch.Tensor | None = None
+    local_q_bounds: tuple[int, ...] = ()
+    context_bounds: tuple[int, ...] = ()
 
 
 _DENSE_VIDEO_MASK: ContextVar[_DenseVideoMask | None] = ContextVar("wan_dense_video_mask", default=None)
@@ -660,12 +666,410 @@ class WanSPAttnProcessor(WanAttnProcessor):
         return hidden_states_out
 
 
+_BLOCK_CHUNK_TOKENS = 16384
+_BLOCK_TILE_THRESHOLD_TOKENS = 65536
+_GPU_CKPT_BOUNDARY_BUDGET_BYTES = 10 * (1024**3)
+_OFFLOAD_COPY_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_offload_copy_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _OFFLOAD_COPY_STREAMS.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _OFFLOAD_COPY_STREAMS[idx] = stream
+    return stream
+
+
+def _available_host_bytes_per_rank() -> int:
+    local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    kib = int(line.split()[1])
+                    return (kib * 1024) // local_world
+    except OSError:
+        pass
+    return 32 * (1024**3)
+
+
+class _BoundaryHolder:
+    """Manage async D2H/H2D staging of an inter-block checkpoint boundary activation."""
+
+    def __init__(self, tensor: torch.Tensor, copy_stream: torch.cuda.Stream, *, pin_memory: bool):
+        self.device = tensor.device
+        self.shape = tensor.shape
+        self.dtype = tensor.dtype
+        self._initial_gpu: torch.Tensor | None = tensor
+        self.grad_h: torch.Tensor | None = None
+        self.cpu_buf: torch.Tensor | None = torch.empty(
+            tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=pin_memory
+        )
+        self.copy_done: torch.cuda.Event | None = None
+        if pin_memory:
+            event = torch.cuda.Event()
+            cur_stream = torch.cuda.current_stream(tensor.device)
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_stream(cur_stream)
+                self.cpu_buf.copy_(tensor.detach(), non_blocking=True)
+                event.record(copy_stream)
+            tensor.record_stream(copy_stream)
+            self.copy_done = event
+        else:
+            self.cpu_buf.copy_(tensor.detach(), non_blocking=False)
+
+    def pop_initial_gpu(self) -> torch.Tensor | None:
+        ref = self._initial_gpu
+        self._initial_gpu = None
+        return ref
+
+    def materialize_from_cpu(self) -> torch.Tensor:
+        if self.copy_done is not None:
+            self.copy_done.synchronize()
+            self.copy_done = None
+        assert self.cpu_buf is not None, "Boundary activation buffer was already consumed."
+        out = self.cpu_buf.to(self.device, non_blocking=self.cpu_buf.is_pinned())
+        self.cpu_buf = None
+        return out
+
+    def pop_grad(self) -> torch.Tensor:
+        grad = self.grad_h
+        self.grad_h = None
+        assert grad is not None, "Missing gradient for offloaded boundary activation."
+        return grad
+
+
+class _BoundaryOffloadIn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden_states: torch.Tensor, holder: _BoundaryHolder) -> torch.Tensor:
+        ctx.holder = holder
+        return hidden_states.new_zeros((1,))
+
+    @staticmethod
+    def backward(ctx, _grad_anchor: torch.Tensor):
+        return ctx.holder.pop_grad(), None
+
+
+class _BoundaryOffloadOut(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, anchor: torch.Tensor, holder: _BoundaryHolder) -> torch.Tensor:
+        ctx.holder = holder
+        initial = holder.pop_initial_gpu()
+        if initial is not None:
+            return initial.detach()
+        return holder.materialize_from_cpu()
+
+    @staticmethod
+    def backward(ctx, grad_h: torch.Tensor):
+        ctx.holder.grad_h = grad_h
+        return grad_h.new_zeros((1,)), None
+
+
+def _wan_block_forward_indexed_untiled(
+    block,
+    hidden_states: torch.Tensor,
+    encoder_hidden_states: torch.Tensor,
+    temb: torch.Tensor,
+    rotary_emb,
+    local_sample_ids: torch.Tensor,
+) -> torch.Tensor:
+    """1-pass un-tiled block execution for packed shards <= 65,536 local tokens (zero extra recompute vs baseline)."""
+    sample_table_mods = block.scale_shift_table + temb.float()
+    shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+        sample_table_mods.index_select(0, local_sample_ids).unsqueeze(0).unbind(dim=2)
+    )
+
+    norm_hidden_states = (block.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
+    attn_output = block.attn1(norm_hidden_states, None, None, rotary_emb)
+    hidden_states = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
+
+    norm_hidden_states = block.norm2(hidden_states.float()).type_as(hidden_states)
+    attn_output = block.attn2(norm_hidden_states, encoder_hidden_states, None, None)
+    hidden_states = hidden_states + attn_output
+
+    norm_hidden_states = (block.norm3(hidden_states.float()) * (1 + c_scale_msa) + c_shift_msa).type_as(hidden_states)
+    ff_output = block.ffn(norm_hidden_states)
+    hidden_states = (hidden_states.float() + ff_output.float() * c_gate_msa).type_as(hidden_states)
+    return hidden_states
+
+
+def _slice_packed_cross_attn_tile(
+    packed: _PackedVideoLayout,
+    encoder_hidden_states: torch.Tensor,
+    start: int,
+    end: int,
+    device: torch.device,
+) -> tuple[_PackedVideoLayout | None, torch.Tensor | None]:
+    """Build a contiguous sub-layout and context slice for query tile [start, end)."""
+    valid_end = min(end, packed.valid_local_q)
+    valid_tile_q = max(0, valid_end - start)
+    if valid_tile_q == 0:
+        return None, None
+    q_bounds = packed.local_q_bounds or tuple(int(v) for v in packed.cu_local_q.tolist())
+    ctx_bounds = packed.context_bounds or tuple(int(v) for v in packed.cu_context_k.tolist())
+    i0 = None
+    i1 = 0
+    tile_q_lens: list[int] = []
+    for idx in range(len(packed.lengths)):
+        seg_s = max(q_bounds[idx], start)
+        seg_e = min(q_bounds[idx + 1], valid_end)
+        if seg_e > seg_s:
+            if i0 is None:
+                i0 = idx
+            i1 = idx + 1
+            tile_q_lens.append(seg_e - seg_s)
+    assert i0 is not None and tile_q_lens, "Expected at least one overlapping sample in valid query tile."
+    tile_ctx_lens = packed.context_lengths[i0:i1]
+    enc_slice = encoder_hidden_states[:, ctx_bounds[i0] : ctx_bounds[i1]]
+    tile_q_bounds = tuple(accumulate(tile_q_lens, initial=0))
+    tile_ctx_bounds = tuple(accumulate(tile_ctx_lens, initial=0))
+    sub_layout = _PackedVideoLayout(
+        lengths=packed.lengths[i0:i1],
+        context_lengths=tile_ctx_lens,
+        total_length=valid_tile_q,
+        cu_seqlens=packed.cu_seqlens,
+        max_seqlen=packed.max_seqlen,
+        cu_local_q=torch.tensor(tile_q_bounds, device=device, dtype=torch.int32),
+        max_local_q=max(tile_q_lens),
+        valid_local_q=valid_tile_q,
+        cu_context_k=torch.tensor(tile_ctx_bounds, device=device, dtype=torch.int32),
+        max_context_k=max(tile_ctx_lens),
+        local_sample_ids=None,
+        local_q_bounds=tile_q_bounds,
+        context_bounds=tile_ctx_bounds,
+    )
+    return sub_layout, enc_slice
+
+
+def _run_attn2_tile(
+    block,
+    n2_tile: torch.Tensor,
+    enc_slice: torch.Tensor | None,
+    sub_packed: _PackedVideoLayout | None,
+    *,
+    is_packed_tail_only: bool,
+) -> torch.Tensor:
+    if is_packed_tail_only:
+        out_in_dim = block.attn2.to_out[0].in_features
+        zeros = n2_tile.new_zeros((n2_tile.size(0), n2_tile.size(1), out_in_dim), dtype=_get_weight_dtype(block.attn2.to_out[0]))
+        return block.attn2.to_out[1](block.attn2.to_out[0](zeros))
+    if sub_packed is None:
+        return block.attn2(n2_tile, enc_slice, None, None)
+    token = _PACKED_VIDEO_LAYOUT.set(sub_packed)
+    try:
+        return block.attn2(n2_tile, enc_slice, None, None)
+    finally:
+        _PACKED_VIDEO_LAYOUT.reset(token)
+
+
+def _wan_block_forward_chunked(
+    block,
+    hidden_states: torch.Tensor,
+    encoder_hidden_states: torch.Tensor,
+    temb: torch.Tensor,
+    rotary_emb,
+    local_sample_ids: torch.Tensor | None = None,
+    packed_layout: _PackedVideoLayout | None = None,
+) -> torch.Tensor:
+    """Execute WanTransformerBlock with token-tiled norms/cross-attn/FFN when B * L_local > 65,536 across all strategies."""
+    batch_size, seq_len, _ = hidden_states.shape
+    chunk_seq = max(1, _BLOCK_CHUNK_TOKENS // max(1, batch_size))
+    use_tile_ckpt = torch.is_grad_enabled()
+
+    static_mods = None
+    sample_table_mods = None
+    if local_sample_ids is not None:
+        sample_table_mods = block.scale_shift_table + temb.float()
+    elif temb.ndim == 3:
+        static_mods = (block.scale_shift_table + temb.float()).chunk(6, dim=1)
+
+    # 1. Self-attention pre-norm (tiled & checkpointed to avoid retaining FP32 LayerNorm inputs across all tiles)
+    def _norm1_static(h_in: torch.Tensor, s_m: torch.Tensor, sc_m: torch.Tensor):
+        return (block.norm1(h_in.float()) * (1 + sc_m) + s_m).type_as(h_in)
+
+    def _norm1_indexed(h_in: torch.Tensor, table_mods: torch.Tensor, ids: torch.Tensor):
+        s_m = table_mods[:, 0].index_select(0, ids).unsqueeze(0)
+        sc_m = table_mods[:, 1].index_select(0, ids).unsqueeze(0)
+        return (block.norm1(h_in.float()) * (1 + sc_m) + s_m).type_as(h_in)
+
+    def _norm1_4d(h_in: torch.Tensor, temb_tile: torch.Tensor, sst_head: torch.Tensor):
+        s_m, sc_m = (sst_head.unsqueeze(0) + temb_tile.float()).unbind(dim=2)
+        return (block.norm1(h_in.float()) * (1 + sc_m) + s_m).type_as(h_in)
+
+    norm1_tiles = []
+    for start in range(0, seq_len, chunk_seq):
+        end = min(start + chunk_seq, seq_len)
+        h_tile = hidden_states[:, start:end]
+        if static_mods is not None:
+            fn_args = (_norm1_static, h_tile, static_mods[0], static_mods[1])
+        elif sample_table_mods is not None:
+            fn_args = (_norm1_indexed, h_tile, sample_table_mods, local_sample_ids[start:end])
+        else:
+            fn_args = (_norm1_4d, h_tile, temb[:, start:end, 0:2], block.scale_shift_table[:, 0:2])
+        norm1_tiles.append(checkpoint(*fn_args, use_reentrant=False) if use_tile_ckpt else fn_args[0](*fn_args[1:]))
+    norm_hidden_states = torch.cat(norm1_tiles, dim=1)
+    del norm1_tiles
+
+    attn_output = block.attn1(norm_hidden_states, None, None, rotary_emb)
+    del norm_hidden_states
+
+    # 2. Residual 1 + Cross-attention pre-norm + Query-tiled Cross-attention + Residual 2
+    # Fusing this token-independent stage per query tile avoids materializing full-sequence
+    # norm2/attn2 intermediate buffers (~16.8 GiB saved at 35s 1080p T2V-A14B).
+    def _res1_attn2_static(
+        h_in: torch.Tensor,
+        a_in: torch.Tensor,
+        g_m: torch.Tensor,
+        enc_in: torch.Tensor | None,
+        sub_p: _PackedVideoLayout | None,
+        tail_only: bool,
+    ):
+        h_next = (h_in.float() + a_in * g_m).type_as(h_in)
+        n2 = block.norm2(h_next.float()).type_as(h_next)
+        return h_next + _run_attn2_tile(block, n2, enc_in, sub_p, is_packed_tail_only=tail_only)
+
+    def _res1_attn2_indexed(
+        h_in: torch.Tensor,
+        a_in: torch.Tensor,
+        table_mods: torch.Tensor,
+        ids: torch.Tensor,
+        enc_in: torch.Tensor | None,
+        sub_p: _PackedVideoLayout | None,
+        tail_only: bool,
+    ):
+        g_m = table_mods[:, 2].index_select(0, ids).unsqueeze(0)
+        h_next = (h_in.float() + a_in * g_m).type_as(h_in)
+        n2 = block.norm2(h_next.float()).type_as(h_next)
+        return h_next + _run_attn2_tile(block, n2, enc_in, sub_p, is_packed_tail_only=tail_only)
+
+    def _res1_attn2_4d(
+        h_in: torch.Tensor,
+        a_in: torch.Tensor,
+        temb_g: torch.Tensor,
+        sst_g: torch.Tensor,
+        enc_in: torch.Tensor | None,
+        sub_p: _PackedVideoLayout | None,
+        tail_only: bool,
+    ):
+        g_m = sst_g.unsqueeze(0) + temb_g.float()
+        h_next = (h_in.float() + a_in * g_m).type_as(h_in)
+        n2 = block.norm2(h_next.float()).type_as(h_next)
+        return h_next + _run_attn2_tile(block, n2, enc_in, sub_p, is_packed_tail_only=tail_only)
+
+    h2_tiles = []
+    for start in range(0, seq_len, chunk_seq):
+        end = min(start + chunk_seq, seq_len)
+        h_tile = hidden_states[:, start:end]
+        a_tile = attn_output[:, start:end]
+        if packed_layout is not None:
+            sub_p, enc_in = _slice_packed_cross_attn_tile(
+                packed_layout, encoder_hidden_states, start, end, hidden_states.device
+            )
+            tail_only = sub_p is None
+        else:
+            sub_p = None
+            enc_in = encoder_hidden_states
+            tail_only = False
+        if static_mods is not None:
+            fn_args = (_res1_attn2_static, h_tile, a_tile, static_mods[2], enc_in, sub_p, tail_only)
+        elif sample_table_mods is not None:
+            fn_args = (
+                _res1_attn2_indexed,
+                h_tile,
+                a_tile,
+                sample_table_mods,
+                local_sample_ids[start:end],
+                enc_in,
+                sub_p,
+                tail_only,
+            )
+        else:
+            fn_args = (
+                _res1_attn2_4d,
+                h_tile,
+                a_tile,
+                temb[:, start:end, 2],
+                block.scale_shift_table[:, 2],
+                enc_in,
+                sub_p,
+                tail_only,
+            )
+        h2_tiles.append(checkpoint(*fn_args, use_reentrant=False) if use_tile_ckpt else fn_args[0](*fn_args[1:]))
+    del hidden_states, attn_output
+    hidden_states = torch.cat(h2_tiles, dim=1)
+    del h2_tiles
+
+    # 3. Pre-FFN norm + FFN + Residual 3 (tiled & checkpointed per chunk)
+    def _ffn_tile_static(h_in: torch.Tensor, c_shift: torch.Tensor, c_scale: torch.Tensor, c_gate: torch.Tensor):
+        norm3_h = (block.norm3(h_in.float()) * (1 + c_scale) + c_shift).type_as(h_in)
+        ff_out = block.ffn(norm3_h)
+        return (h_in.float() + ff_out.float() * c_gate).type_as(h_in)
+
+    def _ffn_tile_indexed(h_in: torch.Tensor, table_mods: torch.Tensor, ids: torch.Tensor):
+        c_shift = table_mods[:, 3].index_select(0, ids).unsqueeze(0)
+        c_scale = table_mods[:, 4].index_select(0, ids).unsqueeze(0)
+        c_gate = table_mods[:, 5].index_select(0, ids).unsqueeze(0)
+        norm3_h = (block.norm3(h_in.float()) * (1 + c_scale) + c_shift).type_as(h_in)
+        ff_out = block.ffn(norm3_h)
+        return (h_in.float() + ff_out.float() * c_gate).type_as(h_in)
+
+    def _ffn_tile_4d(h_in: torch.Tensor, temb_tile: torch.Tensor, sst_tail: torch.Tensor):
+        c_shift, c_scale, c_gate = (sst_tail.unsqueeze(0) + temb_tile.float()).unbind(dim=2)
+        norm3_h = (block.norm3(h_in.float()) * (1 + c_scale) + c_shift).type_as(h_in)
+        ff_out = block.ffn(norm3_h)
+        return (h_in.float() + ff_out.float() * c_gate).type_as(h_in)
+
+    out_tiles = []
+    for start in range(0, seq_len, chunk_seq):
+        end = min(start + chunk_seq, seq_len)
+        h_tile = hidden_states[:, start:end]
+        if static_mods is not None:
+            fn_args = (_ffn_tile_static, h_tile, static_mods[3], static_mods[4], static_mods[5])
+        elif sample_table_mods is not None:
+            fn_args = (_ffn_tile_indexed, h_tile, sample_table_mods, local_sample_ids[start:end])
+        else:
+            fn_args = (_ffn_tile_4d, h_tile, temb[:, start:end, 3:6], block.scale_shift_table[:, 3:6])
+        out_tiles.append(checkpoint(*fn_args, use_reentrant=False) if use_tile_ckpt else fn_args[0](*fn_args[1:]))
+    return torch.cat(out_tiles, dim=1)
+
+
+_ORIG_WAN_BLOCK_FORWARD = WanTransformerBlock.forward
+
+
+def WanTransformerBlock_forward(
+    self: WanTransformerBlock,
+    hidden_states: torch.Tensor,
+    encoder_hidden_states: torch.Tensor,
+    temb: torch.Tensor,
+    rotary_emb,
+) -> torch.Tensor:
+    packed_layout = _PACKED_VIDEO_LAYOUT.get()
+    sample_ids = packed_layout.local_sample_ids if packed_layout is not None else None
+    # Strictly uniform threshold across all scheduling & attention strategies:
+    # tile/recompute token-wise ops ONLY when local shard exceeds _BLOCK_TILE_THRESHOLD_TOKENS.
+    if hidden_states.size(0) * hidden_states.size(1) > _BLOCK_TILE_THRESHOLD_TOKENS:
+        return _wan_block_forward_chunked(
+            self,
+            hidden_states,
+            encoder_hidden_states,
+            temb,
+            rotary_emb,
+            local_sample_ids=sample_ids,
+            packed_layout=packed_layout,
+        )
+    if sample_ids is not None:
+        return _wan_block_forward_indexed_untiled(
+            self, hidden_states, encoder_hidden_states, temb, rotary_emb, sample_ids
+        )
+    return _ORIG_WAN_BLOCK_FORWARD(self, hidden_states, encoder_hidden_states, temb, rotary_emb)
+
+
 def _wan_block_ckpt_wrapper(block, packed_layout: _PackedVideoLayout | None = None, bucket_mask=None):
     """Return a callable compatible with VeOmni's gradient checkpointing.
 
-    VeOmni's ``_gradient_checkpointing_func`` passes an ``early_stop`` kwarg that
-    diffusers' ``WanTransformerBlock.forward()`` does not accept; this wrapper
-    absorbs and ignores it.
+    Always invokes ``block(...)`` (``nn.Module.__call__``) so FSDP2's pre/post
+    forward and backward unshard/reshard hooks execute properly.
     """
 
     def custom_forward(*args, early_stop=None, **kwargs):
@@ -787,82 +1191,175 @@ def _run_wan_blocks(
     bucket_mask=None,
 ):
     checkpointing = torch.is_grad_enabled() and self.gradient_checkpointing
-    for block in self.blocks:
+    num_blocks = len(self.blocks)
+    per_block_bytes = hidden_states.numel() * hidden_states.element_size()
+    offload_count = 0
+    pin_limit_blocks = 0
+    copy_stream = None
+    if checkpointing and hidden_states.is_cuda and num_blocks * per_block_bytes > _GPU_CKPT_BOUNDARY_BUDGET_BYTES:
+        gpu_budget = 2 * per_block_bytes if per_block_bytes >= (1024**3) else _GPU_CKPT_BOUNDARY_BUDGET_BYTES
+        keep_on_gpu = max(2, gpu_budget // max(1, per_block_bytes))
+        if num_blocks > keep_on_gpu:
+            avail_host = _available_host_bytes_per_rank()
+            max_host_blocks = max(0, int(0.75 * avail_host) // max(1, per_block_bytes))
+            pin_limit_blocks = max(0, int(0.35 * avail_host) // max(1, per_block_bytes))
+            offload_count = min(num_blocks - keep_on_gpu, max_host_blocks)
+            if offload_count > 0:
+                copy_stream = _get_offload_copy_stream(hidden_states.device)
+
+    for idx, block in enumerate(self.blocks):
         forward = (
             _wan_block_ckpt_wrapper(block, packed_layout, bucket_mask)
             if checkpointing or packed_layout is not None or bucket_mask is not None
             else block
         )
         if checkpointing:
-            hidden_states = self._gradient_checkpointing_func(
-                forward, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb
-            )
+            if idx < offload_count and copy_stream is not None:
+                holder = _BoundaryHolder(hidden_states, copy_stream, pin_memory=(idx < pin_limit_blocks))
+                anchor = _BoundaryOffloadIn.apply(hidden_states, holder)
+                del hidden_states
+
+                def _offloaded_forward(
+                    anchor_t, enc_states, t_proj, rot_emb, early_stop=None, _fn=forward, _holder=holder
+                ):
+                    h_reloaded = _BoundaryOffloadOut.apply(anchor_t, _holder)
+                    return _fn(h_reloaded, enc_states, t_proj, rot_emb, early_stop=early_stop)
+
+                hidden_states = self._gradient_checkpointing_func(
+                    _offloaded_forward, anchor, encoder_hidden_states, timestep_proj, rotary_emb
+                )
+            else:
+                hidden_states = self._gradient_checkpointing_func(
+                    forward, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb
+                )
         else:
             hidden_states = forward(hidden_states, encoder_hidden_states, timestep_proj, rotary_emb)
 
     return hidden_states
 
 
-_OUTPUT_HEAD_CHUNK_TOKENS = 65536
+_OUTPUT_HEAD_CHUNK_TOKENS = 16384
+
+
+def _project_wan_output_shard(
+    self,
+    hidden_states: torch.Tensor,
+    temb: torch.Tensor,
+    *,
+    local_sample_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply token-wise norm_out + AdaLN scale/shift + proj_out on a local sequence shard."""
+    batch_size, seq_len, _ = hidden_states.shape
+    chunk_seq = max(1, _OUTPUT_HEAD_CHUNK_TOKENS // max(1, batch_size))
+
+    static_shift = static_scale = None
+    sample_table_out = None
+    if local_sample_ids is not None:
+        sample_table_out = (self.scale_shift_table.to(temb.device) + temb.unsqueeze(1)).to(hidden_states.device)
+    elif temb.ndim == 2:
+        static_shift, static_scale = (
+            self.scale_shift_table.to(temb.device) + temb.unsqueeze(1)
+        ).chunk(2, dim=1)
+        static_shift = static_shift.to(hidden_states.device)
+        static_scale = static_scale.to(hidden_states.device)
+
+    if batch_size * seq_len <= _BLOCK_TILE_THRESHOLD_TOKENS:
+        if static_shift is not None:
+            normed = (self.norm_out(hidden_states.float()) * (1 + static_scale) + static_shift).type_as(hidden_states)
+            return self.proj_out(normed)
+        if sample_table_out is not None:
+            c_shift, c_scale = sample_table_out.index_select(0, local_sample_ids).unsqueeze(0).unbind(dim=2)
+            normed = (self.norm_out(hidden_states.float()) * (1 + c_scale) + c_shift).type_as(hidden_states)
+            return self.proj_out(normed)
+        c_shift, c_scale = (
+            self.scale_shift_table.unsqueeze(0).to(temb.device) + temb.unsqueeze(2)
+        ).unbind(dim=2)
+        normed = (
+            self.norm_out(hidden_states.float()) * (1 + c_scale.to(hidden_states.device))
+            + c_shift.to(hidden_states.device)
+        ).type_as(hidden_states)
+        return self.proj_out(normed)
+
+    use_ckpt = torch.is_grad_enabled() and self.gradient_checkpointing
+
+    def _project_chunk_static(chunk_h, chunk_scale, chunk_shift):
+        normed = (self.norm_out(chunk_h.float()) * (1 + chunk_scale) + chunk_shift).type_as(chunk_h)
+        return self.proj_out(normed)
+
+    def _project_chunk_indexed(chunk_h, table_out, ids):
+        c_shift = table_out[:, 0].index_select(0, ids).unsqueeze(0)
+        c_scale = table_out[:, 1].index_select(0, ids).unsqueeze(0)
+        normed = (self.norm_out(chunk_h.float()) * (1 + c_scale) + c_shift).type_as(chunk_h)
+        return self.proj_out(normed)
+
+    def _project_chunk_3d(chunk_h, t_slice):
+        c_shift, c_scale = (
+            self.scale_shift_table.unsqueeze(0).to(t_slice.device) + t_slice.unsqueeze(2)
+        ).unbind(dim=2)
+        normed = (
+            self.norm_out(chunk_h.float()) * (1 + c_scale.to(chunk_h.device)) + c_shift.to(chunk_h.device)
+        ).type_as(chunk_h)
+        return self.proj_out(normed)
+
+    projected = []
+    for start in range(0, seq_len, chunk_seq):
+        end = min(start + chunk_seq, seq_len)
+        chunk_h = hidden_states[:, start:end]
+        if static_shift is not None:
+            if use_ckpt:
+                projected.append(
+                    checkpoint(_project_chunk_static, chunk_h, static_scale, static_shift, use_reentrant=False)
+                )
+            else:
+                projected.append(_project_chunk_static(chunk_h, static_scale, static_shift))
+        elif sample_table_out is not None:
+            ids_tile = local_sample_ids[start:end]
+            if use_ckpt:
+                projected.append(
+                    checkpoint(_project_chunk_indexed, chunk_h, sample_table_out, ids_tile, use_reentrant=False)
+                )
+            else:
+                projected.append(_project_chunk_indexed(chunk_h, sample_table_out, ids_tile))
+        else:
+            t_tile = temb[:, start:end]
+            if use_ckpt:
+                projected.append(checkpoint(_project_chunk_3d, chunk_h, t_tile, use_reentrant=False))
+            else:
+                projected.append(_project_chunk_3d(chunk_h, t_tile))
+    return torch.cat(projected, dim=1)
+
+
+def _unpatchify_wan_output(projected: torch.Tensor, grid: tuple[int, int, int], patch_size: tuple[int, int, int]):
+    batch_size = projected.size(0)
+    post_patch_num_frames, post_patch_height, post_patch_width = grid
+    p_t, p_h, p_w = patch_size
+    out = projected.reshape(
+        batch_size, post_patch_num_frames, post_patch_height, post_patch_width, p_t, p_h, p_w, -1
+    )
+    out = out.permute(0, 7, 1, 4, 2, 5, 3, 6)
+    return out.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
 
 def _finish_wan_sample(self, hidden_states, temb, grid, *, already_gathered: bool = False):
     parallel_state = get_parallel_state()
-    batch_size = hidden_states.size(0)
     post_patch_num_frames, post_patch_height, post_patch_width = grid
-    p_t, p_h, p_w = self.config.patch_size
-    # SP: gather before output head – every rank holds the full sequence so
-    # that the loss is identical across SP ranks.
+    total_tokens = post_patch_num_frames * post_patch_height * post_patch_width
+
     if parallel_state.sp_enabled and not already_gathered:
-        hidden_states = gather_outputs(
-            hidden_states,
+        if temb.ndim == 3:
+            temb = slice_input_tensor(temb, dim=1, group=parallel_state.sp_group)
+        projected_local = _project_wan_output_shard(self, hidden_states, temb)
+        projected = gather_outputs(
+            projected_local,
             gather_dim=1,
             padding_dim=1,
-            unpad_dim_size=post_patch_num_frames * post_patch_height * post_patch_width,
+            unpad_dim_size=total_tokens,
             group=parallel_state.sp_group,
         )
-
-    # 5. Output: norm → projection → unpatchify
-    if temb.ndim == 3:
-        shift, scale = (self.scale_shift_table.unsqueeze(0).to(temb.device) + temb.unsqueeze(2)).chunk(2, dim=2)
-        shift = shift.squeeze(2)
-        scale = scale.squeeze(2)
     else:
-        shift, scale = (self.scale_shift_table.to(temb.device) + temb.unsqueeze(1)).chunk(2, dim=1)
+        projected = _project_wan_output_shard(self, hidden_states, temb)
 
-    shift = shift.to(hidden_states.device)
-    scale = scale.to(hidden_states.device)
-    seq_len = hidden_states.size(1)
-    if seq_len <= _OUTPUT_HEAD_CHUNK_TOKENS:
-        hidden_states = (self.norm_out(hidden_states.float()) * (1 + scale) + shift).type_as(hidden_states)
-        hidden_states = self.proj_out(hidden_states)
-    else:
-        use_ckpt = torch.is_grad_enabled() and self.gradient_checkpointing
-
-        def _project_chunk(chunk_h, chunk_scale, chunk_shift):
-            normed = (self.norm_out(chunk_h.float()) * (1 + chunk_scale) + chunk_shift).type_as(chunk_h)
-            return self.proj_out(normed)
-
-        projected = []
-        for start in range(0, seq_len, _OUTPUT_HEAD_CHUNK_TOKENS):
-            end = min(start + _OUTPUT_HEAD_CHUNK_TOKENS, seq_len)
-            c_scale = scale[:, start:end] if scale.size(1) > 1 else scale
-            c_shift = shift[:, start:end] if shift.size(1) > 1 else shift
-            chunk_h = hidden_states[:, start:end]
-            if use_ckpt:
-                projected.append(checkpoint(_project_chunk, chunk_h, c_scale, c_shift, use_reentrant=False))
-            else:
-                projected.append(_project_chunk(chunk_h, c_scale, c_shift))
-        hidden_states = torch.cat(projected, dim=1)
-
-    hidden_states = hidden_states.reshape(
-        batch_size, post_patch_num_frames, post_patch_height, post_patch_width, p_t, p_h, p_w, -1
-    )
-    hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
-    output = hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
-
-    # Return a plain tensor to simplify the DiT wrapper's forward.
-    return output
+    return _unpatchify_wan_output(projected, grid, self.config.patch_size)
 
 
 def WanTransformer3DModel_forward(
@@ -935,40 +1432,101 @@ def _forward_wan_pack(self, samples):
     if len(samples) == 1:
         return [_WanTransformer3DModel.forward(self, *samples[0])]
     parallel_state = get_parallel_state()
-    prepared = [_prepare_wan_sample(self, *sample, slice_sp=False) for sample in samples]
-    hidden_states, contexts, time_projections, positions, tembs, grids = zip(*prepared)
-    lengths = tuple(hidden.size(1) for hidden in hidden_states)
-    context_lengths = tuple(ctx.size(1) for ctx in contexts)
+    p_t, p_h, p_w = self.config.patch_size
+    lengths = tuple(
+        (sample[0].size(2) // p_t) * (sample[0].size(3) // p_h) * (sample[0].size(4) // p_w) for sample in samples
+    )
     total_length = sum(lengths)
-    time_projections = [
-        time if time.ndim == 4 else time.unsqueeze(1).expand(-1, length, -1, -1)
-        for time, length in zip(time_projections, lengths)
-    ]
-    hidden_cat = torch.cat(hidden_states, dim=1)
-    context_cat = torch.cat(contexts, dim=1)
-    tproj_cat = torch.cat(time_projections, dim=1)
-    cos_list, sin_list = zip(*positions)
-    rotary_cat = (torch.cat(cos_list, dim=1), torch.cat(sin_list, dim=1))
-
+    cu_bounds = list(accumulate(lengths, initial=0))
     if parallel_state.sp_enabled:
-        hidden_cat = slice_input_tensor(hidden_cat, dim=1, group=parallel_state.sp_group)
-        tproj_cat = slice_input_tensor(tproj_cat, dim=1, group=parallel_state.sp_group)
-        local_length = hidden_cat.size(1)
-        rank_start = parallel_state.sp_rank * local_length
+        sp_world = dist.get_world_size(parallel_state.sp_group)
+        sp_rank = dist.get_rank(parallel_state.sp_group)
+        local_length = (total_length + sp_world - 1) // sp_world
+        rank_start = sp_rank * local_length
         rank_end = min(total_length, rank_start + local_length)
     else:
         local_length = total_length
         rank_start = 0
         rank_end = total_length
 
+    hidden_shards = []
+    contexts = []
+    time_projections = []
+    cos_list = []
+    sin_list = []
+    tembs = []
+    grids = []
+    all_tproj_3d = True
+    all_temb_2d = True
+
+    for idx, sample in enumerate(samples):
+        h_i, ctx_i, tproj_i, pos_i, temb_i, grid_i = _prepare_wan_sample(self, *sample, slice_sp=False)
+        seg_start = cu_bounds[idx]
+        seg_end = cu_bounds[idx + 1]
+        local_s = max(0, rank_start - seg_start)
+        local_e = max(local_s, min(seg_end, rank_end) - seg_start)
+        hidden_shards.append(h_i[:, local_s:local_e].contiguous())
+        del h_i
+        contexts.append(ctx_i)
+        cos_list.append(pos_i[0])
+        sin_list.append(pos_i[1])
+        grids.append(grid_i)
+        if tproj_i.ndim == 4:
+            all_tproj_3d = False
+        time_projections.append((tproj_i, local_s, local_e))
+        if temb_i.ndim == 3:
+            all_temb_2d = False
+            tembs.append(temb_i[:, local_s:local_e].contiguous())
+        else:
+            tembs.append(temb_i)
+        del temb_i
+
+    hidden_cat = torch.cat(hidden_shards, dim=1)
+    del hidden_shards
+    valid_local_q = hidden_cat.size(1)
+    tail_pad = local_length - valid_local_q
+    if tail_pad > 0:
+        hidden_cat = F.pad(hidden_cat, (0, 0, 0, tail_pad))
+
     device = hidden_cat.device
-    cu_bounds = list(accumulate(lengths, initial=0))
-    cu_seqlens = torch.tensor(cu_bounds, device=device, dtype=torch.int32)
+    context_lengths = tuple(ctx.size(1) for ctx in contexts)
+    context_cat = torch.cat(contexts, dim=1)
+    rotary_cat = (torch.cat(cos_list, dim=1), torch.cat(sin_list, dim=1))
+    del contexts, cos_list, sin_list
+
     local_q_lens = [
         max(0, min(rank_end, cu_bounds[idx + 1]) - max(rank_start, cu_bounds[idx])) for idx in range(len(lengths))
     ]
-    cu_local_q = torch.tensor(list(accumulate(local_q_lens, initial=0)), device=device, dtype=torch.int32)
-    cu_context_k = torch.tensor(list(accumulate(context_lengths, initial=0)), device=device, dtype=torch.int32)
+    local_sample_ids = None
+    if all_tproj_3d:
+        tproj_cat = torch.cat([tp for tp, _, _ in time_projections], dim=0)
+        counts_t = torch.tensor(local_q_lens, device=device, dtype=torch.int64)
+        sample_ids_valid = torch.repeat_interleave(
+            torch.arange(len(lengths), device=device, dtype=torch.int64),
+            counts_t,
+            output_size=valid_local_q,
+        )
+        if tail_pad > 0:
+            pad_id = sample_ids_valid[-1].item() if valid_local_q > 0 else 0
+            local_sample_ids = F.pad(sample_ids_valid, (0, tail_pad), value=pad_id)
+        else:
+            local_sample_ids = sample_ids_valid
+    else:
+        tproj_shards = [
+            tp[:, s:e].contiguous() if tp.ndim == 4 else tp.unsqueeze(1).expand(-1, e - s, -1, -1).contiguous()
+            for tp, s, e in time_projections
+        ]
+        tproj_cat = torch.cat(tproj_shards, dim=1)
+        del tproj_shards
+        if tail_pad > 0:
+            tproj_cat = F.pad(tproj_cat, (0, 0, 0, 0, 0, tail_pad))
+    del time_projections
+
+    local_q_bounds = tuple(accumulate(local_q_lens, initial=0))
+    context_bounds = tuple(accumulate(context_lengths, initial=0))
+    cu_seqlens = torch.tensor(cu_bounds, device=device, dtype=torch.int32)
+    cu_local_q = torch.tensor(local_q_bounds, device=device, dtype=torch.int32)
+    cu_context_k = torch.tensor(context_bounds, device=device, dtype=torch.int32)
     packed_layout = _PackedVideoLayout(
         lengths=lengths,
         context_lengths=context_lengths,
@@ -977,23 +1535,52 @@ def _forward_wan_pack(self, samples):
         max_seqlen=max(lengths),
         cu_local_q=cu_local_q,
         max_local_q=max(local_q_lens) if local_q_lens else 0,
-        valid_local_q=max(0, rank_end - rank_start),
+        valid_local_q=valid_local_q,
         cu_context_k=cu_context_k,
         max_context_k=max(context_lengths),
+        local_sample_ids=local_sample_ids,
+        local_q_bounds=local_q_bounds,
+        context_bounds=context_bounds,
     )
 
     output = _run_wan_blocks(self, hidden_cat, context_cat, tproj_cat, rotary_cat, packed_layout=packed_layout)
+
+    if all_temb_2d:
+        temb_pack = torch.cat(tembs, dim=0)
+        if local_sample_ids is None:
+            counts_t = torch.tensor(local_q_lens, device=device, dtype=torch.int64)
+            ids_v = torch.repeat_interleave(
+                torch.arange(len(lengths), device=device, dtype=torch.int64), counts_t, output_size=valid_local_q
+            )
+            out_sample_ids = F.pad(ids_v, (0, tail_pad), value=0) if tail_pad > 0 else ids_v
+        else:
+            out_sample_ids = local_sample_ids
+        projected_local = _project_wan_output_shard(self, output, temb_pack, local_sample_ids=out_sample_ids)
+    else:
+        temb_shards = [
+            tb if tb.ndim == 3 else tb.unsqueeze(1).expand(-1, q_len, -1).contiguous()
+            for tb, q_len in zip(tembs, local_q_lens)
+        ]
+        temb_local = torch.cat(temb_shards, dim=1)
+        if tail_pad > 0:
+            temb_local = F.pad(temb_local, (0, 0, 0, tail_pad))
+        projected_local = _project_wan_output_shard(self, output, temb_local)
+    del output, tembs
+
     if parallel_state.sp_enabled:
-        output = gather_outputs(
-            output,
+        projected_full = gather_outputs(
+            projected_local,
             gather_dim=1,
             padding_dim=1,
             unpad_dim_size=total_length,
             group=parallel_state.sp_group,
         )
+    else:
+        projected_full = projected_local
+
     return [
-        _finish_wan_sample(self, shard, temb, grid, already_gathered=True)
-        for shard, temb, grid in zip(output.split(lengths, dim=1), tembs, grids)
+        _unpatchify_wan_output(shard, grid, self.config.patch_size)
+        for shard, grid in zip(projected_full.split(lengths, dim=1), grids)
     ]
 
 
@@ -1159,6 +1746,7 @@ def apply_veomni_wan_transformer_patch() -> None:
     interned attention kernel. Cross-attn and image tokens pass ``skip_ulysses``.
     """
     _WanTransformer3DModel.forward = WanTransformer3DModel_forward
+    WanTransformerBlock.forward = WanTransformerBlock_forward
     _WanTransformer3DModel._supports_flash_attn = True
     _WanTransformer3DModel._supports_flash_attn_2 = True
     logger.info_rank0("Applied VeOmni SP patch to WanTransformer3DModel.forward.")

@@ -200,6 +200,7 @@ if [[ -n $calibrate_link ]]; then
 fi
 if ((profile_boundary)); then
     printf 'Node %s profiling anchor boundary\n' "$node_rank"
+    rc=0
     "$python_bin" -m torch.distributed.run --nnodes="$nodes" --nproc-per-node="$gpus" \
         --rdzv-backend=static --node-rank="$node_rank" --master-addr="$master_addr" \
         --master-port="$master_port" --rdzv-conf=timeout=90 \
@@ -212,12 +213,14 @@ if ((profile_boundary)); then
         ' _ "$python_bin" "$script_dir/profile_anchor_boundary.py" "$config" \
         --profile.output "$out_dir/anchor_profile.json" --profile.plot "$out_dir/anchor_profile.png" \
         --train.checkpoint.output_dir "$out_dir/runargs/profile" \
-        "${topology[@]}" "${overrides[@]}" 2>&1 | tee -- "$out_dir/anchor_profile.node$node_rank.log"
-    if [[ -n $peer ]]; then wait "$peer_pid"; trap - EXIT; fi
-    exit 0
+        "${topology[@]}" "${overrides[@]}" 2>&1 | tee -- "$out_dir/anchor_profile.node$node_rank.log" || rc=$?
+    peer_rc=0
+    if [[ -n $peer ]]; then wait "$peer_pid" || peer_rc=$?; trap - EXIT; fi
+    exit $((rc != 0 ? rc : peer_rc))
 fi
 if ((qfirst_ablation)); then
     printf 'Node %s running operator-level Q-First vs KV-First ablation\n' "$node_rank"
+    rc=0
     "$python_bin" -m torch.distributed.run --nnodes="$nodes" --nproc-per-node="$gpus" \
         --rdzv-backend=static --node-rank="$node_rank" --master-addr="$master_addr" \
         --master-port="$master_port" --rdzv-conf=timeout=90 \
@@ -233,10 +236,12 @@ if ((qfirst_ablation)); then
         --output "$out_dir/qfirst_vs_kvfirst.json" \
         --csv "$out_dir/qfirst_vs_kvfirst.csv" \
         --plot "$out_dir/qfirst_vs_kvfirst.png" \
-        "${overrides[@]}" 2>&1 | tee -- "$out_dir/qfirst_ablation.node$node_rank.log"
-    if [[ -n $peer ]]; then wait "$peer_pid"; trap - EXIT; fi
-    exit 0
+        "${overrides[@]}" 2>&1 | tee -- "$out_dir/qfirst_ablation.node$node_rank.log" || rc=$?
+    peer_rc=0
+    if [[ -n $peer ]]; then wait "$peer_pid" || peer_rc=$?; trap - EXIT; fi
+    exit $((rc != 0 ? rc : peer_rc))
 fi
+failed_modes=()
 for index in "${!cases[@]}"; do
     label=${cases[index]}
     mode=${label%-*}
@@ -250,6 +255,8 @@ for index in "${!cases[@]}"; do
     fi
     printf 'Node %s starting %s\n' "$node_rank" "$label"
     # Apply rank reordering in workers, after torchrun establishes the static rendezvous.
+    # Keep node 0 and node 1 advancing across port offsets in lockstep even if one mode fails.
+    mode_rc=0
     "$python_bin" -m torch.distributed.run --nnodes="$nodes" --nproc-per-node="$gpus" \
         --rdzv-backend=static --node-rank="$node_rank" --master-addr="$master_addr" \
         --master-port="$((master_port + index))" --rdzv-conf=timeout=90 \
@@ -262,10 +269,19 @@ for index in "${!cases[@]}"; do
         ' _ "$python_bin" scripts/profile/benchmark_memdual.py "$config" \
         --benchmark.mode "$mode" "${pairing[@]}" --benchmark.reference_attention "$reference" \
         --benchmark.output "$out_dir/$label.json" --train.checkpoint.output_dir "$out_dir/runargs/$label" \
-        "${topology[@]}" "${overrides[@]}" 2>&1 | tee -- "$out_dir/$label.node$node_rank.log"
+        "${topology[@]}" "${overrides[@]}" 2>&1 | tee -- "$out_dir/$label.node$node_rank.log" || mode_rc=$?
+    if ((mode_rc != 0)); then
+        printf '[WARN] Node %s mode %s exited with status %d (log: %s/%s.node%s.log)\n' \
+            "$node_rank" "$label" "$mode_rc" "$out_dir" "$label" "$node_rank" >&2
+        failed_modes+=("$label")
+    fi
 done
 
+peer_rc=0
 if [[ -n $peer ]]; then
-    wait "$peer_pid"
+    wait "$peer_pid" || peer_rc=$?
     trap - EXIT
+fi
+if ((${#failed_modes[@]} > 0 || peer_rc != 0)); then
+    exit 1
 fi

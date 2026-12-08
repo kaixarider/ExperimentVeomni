@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import json
 import math
 import os
@@ -1296,8 +1297,13 @@ def main():
                                 f"Un-chunked Q/O needs {qf_sym / 1024**3:.2f} GiB NVSHMEM heap/GPU (> 85% of {nvshmem_heap_str})",
                             )
 
-                    # Always benchmark NCCL KV-First across candidate P_blk (or primary P_blk) for same-transport proof
-                    nccl_blocks = [candidate_blocks[0], candidate_blocks[-1]] if len(candidate_blocks) > 1 else candidate_blocks
+                    # Benchmark NCCL KV-First across representative P_blk (including 4 & 8 when present) for same-transport proof
+                    if len(candidate_blocks) <= 4:
+                        nccl_blocks = list(candidate_blocks)
+                    else:
+                        mid1 = 4 if 4 in candidate_blocks else candidate_blocks[len(candidate_blocks) // 3]
+                        mid2 = 8 if 8 in candidate_blocks else candidate_blocks[(2 * len(candidate_blocks)) // 3]
+                        nccl_blocks = sorted({candidate_blocks[0], mid1, mid2, candidate_blocks[-1]})
                     for blk in sorted(set(nccl_blocks)):
                         methods[f"KV_First_NCCL_P{blk}"] = (
                             lambda x, _rs=rotary_shard, _l=length, _b=blk: run_kv_first(
@@ -1342,9 +1348,24 @@ def main():
                         if m_name == "Standard_Ulysses" or fn is None:
                             continue
                         attn.zero_grad(set_to_none=True)
-                        x_t = x_base.detach().requires_grad_(True)
-                        y_t = fn(x_t)
-                        y_t.backward(dy_base)
+                        x_t = None
+                        y_t = None
+                        local_oom = False
+                        try:
+                            x_t = x_base.detach().requires_grad_(True)
+                            y_t = fn(x_t)
+                            y_t.backward(dy_base)
+                        except torch.cuda.OutOfMemoryError:
+                            local_oom = True
+                        oom_vec = torch.tensor([1 if local_oom else 0], device=device, dtype=torch.int32)
+                        dist.all_reduce(oom_vec, op=dist.ReduceOp.MAX)
+                        if int(oom_vec.item()) > 0:
+                            del x_t, y_t
+                            attn.zero_grad(set_to_none=True)
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                            methods[m_name] = (None, f"CUDA OOM during parity probe at L={length}")
+                            continue
                         y_err = float((y_t[:, :valid] - y_ref_valid).abs().max().item()) if valid > 0 else 0.0
                         dx_err = float((x_t.grad[:, :valid] - dx_ref_valid).abs().max().item()) if valid > 0 else 0.0
                         w_err = max(
@@ -1375,15 +1396,26 @@ def main():
                         if fn is None:
                             method_results[m_name] = {"skipped": True, "reason": skip_reason}
                             continue
-                        stats = measure_operator(
-                            fn,
-                            attn,
-                            x_base,
-                            dy_base,
-                            warmup=args.warmup_steps,
-                            steps=args.steps,
-                            wait_probe_steps=args.wait_probe_steps,
-                        )
+                        try:
+                            stats = measure_operator(
+                                fn,
+                                attn,
+                                x_base,
+                                dy_base,
+                                warmup=args.warmup_steps,
+                                steps=args.steps,
+                                wait_probe_steps=args.wait_probe_steps,
+                            )
+                        except torch.cuda.OutOfMemoryError:
+                            attn.zero_grad(set_to_none=True)
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                            method_results[m_name] = {
+                                "skipped": True,
+                                "oom": True,
+                                "reason": f"CUDA OOM during timing at L={length}",
+                            }
+                            continue
                         f_err, b_err = parity_errors[m_name]
                         stats["max_fwd_abs_err"] = f_err
                         stats["max_bwd_abs_err"] = b_err
