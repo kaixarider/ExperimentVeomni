@@ -157,7 +157,7 @@ def _run_train_step(model, parallel, samples, sidecar, device, expected, backend
     assert any(not torch.equal(before[name], parameter.to_local()) for name, parameter in model.named_parameters())
     runtime.clip_grad_norm = lambda: 0.0
     result = run_benchmark(trainer, benchmark)
-    assert result["video_execution"] == "dense_rows"
+    assert result["video_execution"] == "varlen_concat"
     assert result["steps"] == 1
     assert result["samples"] == 3
     assert result["e2e_seconds"] > 0

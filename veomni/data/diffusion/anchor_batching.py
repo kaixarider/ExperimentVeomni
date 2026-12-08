@@ -59,8 +59,8 @@ def _long_round(remaining, dp_size, lengths, costs, config, dense_shapes):
     anchor_var_cost = _dense_variable_cost(lengths, [anchor], a, b, dense_shapes)
     packs = [[anchor]]
     for rank in range(1, dp_size):
-        if remaining and lengths[remaining[0]] >= boundary:
-            # Property 2 (No-Pollution Dominance): self-sufficient anchors are isolated on every DP rank.
+        if dense_shapes is not None and remaining and lengths[remaining[0]] >= boundary:
+            # Under dense_rows padding, appending shorts to a peer anchor pads them to the anchor width.
             peer_anchor, *remaining = remaining
             packs.append([peer_anchor])
             continue
@@ -69,8 +69,10 @@ def _long_round(remaining, dp_size, lengths, costs, config, dense_shapes):
         skipped = []
         reserve = dp_size - rank - 1
         for position, index in enumerate(remaining):
-            if len(remaining) - position + len(skipped) > reserve and _can_append(
-                pack, index, tokens, costs, budget, dense_shapes
+            if (
+                len(remaining) - position + len(skipped) > reserve
+                and not (pack and lengths[pack[0]] >= boundary and lengths[index] >= boundary)
+                and _can_append(pack, index, tokens, costs, budget, dense_shapes)
             ):
                 candidate = [*pack, index]
                 if _dense_variable_cost(lengths, candidate, a, b, dense_shapes) <= anchor_var_cost:

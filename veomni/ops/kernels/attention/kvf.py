@@ -316,6 +316,85 @@ def _subtract_shard(tensor, start, end):
     return torch.cat((tensor[:, :, :start], tensor[:, :, end:]), dim=2)
 
 
+def _flash_varlen_flat_fwd(q_flat, k_flat, v_flat, cu_q, cu_k, max_q, max_k, scale, *, use_fa3=False):
+    if q_flat.size(0) == 0:
+        empty_lse = q_flat.new_zeros((q_flat.size(1), 0), dtype=torch.float32)
+        return q_flat.new_zeros(q_flat.shape), empty_lse, None, None
+    if use_fa3:
+        fa3_fwd, _ = _load_fa3_ops()
+        out, lse, *_ = fa3_fwd(
+            {
+                "q": q_flat,
+                "k": k_flat,
+                "v": v_flat,
+                "cu_seqlens_q": cu_q,
+                "cu_seqlens_k": cu_k,
+                "max_seqlen_q": max_q,
+                "max_seqlen_k": max_k,
+                "softmax_scale": scale,
+                "causal": False,
+            }
+        )
+        return out, lse, None, None
+    out, lse, seed, offset, _ = torch.ops.aten._flash_attention_forward(
+        q_flat, k_flat, v_flat, cu_q, cu_k, max_q, max_k, 0.0, False, False, scale=scale
+    )
+    return out, lse, seed, offset
+
+
+def _flash_varlen_flat_bwd(
+    grad_flat, q_flat, k_flat, v_flat, out_flat, lse, cu_q, cu_k, max_q, max_k, seed, offset, *, scale, use_fa3=False
+):
+    if q_flat.size(0) == 0:
+        return (
+            grad_flat.new_zeros(q_flat.shape),
+            k_flat.new_zeros(k_flat.shape),
+            v_flat.new_zeros(v_flat.shape),
+        )
+    if use_fa3:
+        _, fa3_bwd = _load_fa3_ops()
+        dq_flat = torch.empty_like(q_flat)
+        dk_flat = torch.empty_like(k_flat)
+        dv_flat = torch.empty_like(v_flat)
+        fa3_bwd(
+            {
+                "dout": grad_flat,
+                "q": q_flat,
+                "k": k_flat,
+                "v": v_flat,
+                "out": out_flat,
+                "softmax_lse": lse.contiguous(),
+                "cu_seqlens_q": cu_q,
+                "cu_seqlens_k": cu_k,
+                "max_seqlen_q": max_q,
+                "max_seqlen_k": max_k,
+                "dq": dq_flat,
+                "dk": dk_flat,
+                "dv": dv_flat,
+                "softmax_scale": scale,
+                "causal": False,
+            }
+        )
+        return dq_flat, dk_flat, dv_flat
+    return torch.ops.aten._flash_attention_backward(
+        grad_flat,
+        q_flat,
+        k_flat,
+        v_flat,
+        out_flat,
+        lse.contiguous(),
+        cu_q,
+        cu_k,
+        max_q,
+        max_k,
+        0.0,
+        False,
+        seed,
+        offset,
+        scale=scale,
+    )
+
+
 def _merge_attention(local, remote):
     lse = torch.logaddexp(local.lse, remote.lse)
     local_weight = (local.lse - lse).exp().unsqueeze(-1)
@@ -328,7 +407,22 @@ class _KVF(torch.autograd.Function):
     """Run a row pipeline and save FlashAttention statistics for backward."""
 
     @staticmethod
-    def forward(ctx, query, key, value, key_wait, value_wait, length, blocks, group, scale, rows, lengths, use_fa3):
+    def forward(
+        ctx,
+        query,
+        key,
+        value,
+        key_wait,
+        value_wait,
+        length,
+        blocks,
+        group,
+        scale,
+        rows,
+        lengths,
+        packed_lengths,
+        use_fa3,
+    ):
         """Exchange query blocks, run attention, and return sequence shards."""
         ctx.group = group
         ctx.rows = rows
@@ -336,14 +430,69 @@ class _KVF(torch.autograd.Function):
         ctx.use_fa3 = use_fa3
         ctx.local_length = query.size(1)
         ctx.blocks = min(blocks, ctx.local_length)
-        padded_length = ctx.local_length * dist.get_world_size(group)
+        world_size = dist.get_world_size(group)
+        padded_length = ctx.local_length * world_size
         ctx.padding = padded_length - length
+        ctx.packed_varlen = packed_lengths is not None and len(packed_lengths) > 1
+        query_blocks = query.tensor_split(ctx.blocks, dim=1)
+
+        if ctx.packed_varlen:
+            block_sizes = [blk.size(1) for blk in query_blocks]
+            block_starts = list(accumulate(block_sizes, initial=0))
+            cu_k_i64 = torch.tensor(list(accumulate(packed_lengths, initial=0)), device=query.device, dtype=torch.int64)
+            cu_k = cu_k_i64.to(torch.int32)
+            max_k = max(packed_lengths)
+            rank_offsets = torch.arange(world_size, device=query.device, dtype=torch.int64)[:, None] * ctx.local_length
+            full_key = full_value = None
+            states = []
+            flash_sizes = []
+
+            def compute_packed(index, wait):
+                nonlocal full_key, full_value
+                if index == 0:
+                    full_key = key_wait()[0, :length].contiguous()
+                    full_value = value_wait()[0, :length].contiguous()
+                q_raw = wait()
+                rows_i = block_sizes[index]
+                offs = block_starts[index] + torch.arange(rows_i, device=q_raw.device, dtype=torch.int64)[None, :]
+                global_idx = (rank_offsets + offs).reshape(-1)
+                valid_pos = torch.nonzero(global_idx < length, as_tuple=False).squeeze(-1)
+                g_valid = global_idx.index_select(0, valid_pos)
+                order = torch.argsort(g_valid, stable=True)
+                perm = valid_pos.index_select(0, order)
+                g_sorted = g_valid.index_select(0, order)
+                cu_q = torch.searchsorted(g_sorted, cu_k_i64).to(torch.int32)
+                max_q = int(cu_q.diff().max().item()) if perm.numel() > 0 else 0
+                q_valid = q_raw[0].index_select(0, perm).contiguous()
+                out_valid, lse, seed, offset = _flash_varlen_flat_fwd(
+                    q_valid, full_key, full_value, cu_q, cu_k, max_q, max_k, scale, use_fa3=use_fa3
+                )
+                out_raw = q_raw.new_zeros(q_raw.shape)
+                if perm.numel() > 0:
+                    out_raw[0].index_copy_(0, perm, out_valid)
+                states.append((q_valid, out_valid, lse, cu_q, cu_k, perm, seed, offset))
+                flash_sizes.append((max_q, max_k))
+                return out_raw
+
+            output = _process_blocks(
+                query_blocks,
+                rows,
+                compute_packed,
+                partial(rows, reverse=True),
+            )
+            ctx.flash_sizes = flash_sizes
+            ctx.save_for_backward(
+                full_key,
+                full_value,
+                *(tensor for state_tuple in states for tensor in state_tuple),
+            )
+            return output
+
         rank = dist.get_rank(group)
-        heads_per_rank = query.size(2) // dist.get_world_size(group)
+        heads_per_rank = query.size(2) // world_size
         heads = slice(rank * heads_per_rank, (rank + 1) * heads_per_rank)
         kv_start = rank * ctx.local_length
         kv_end = min(kv_start + ctx.local_length, length)
-        query_blocks = query.tensor_split(ctx.blocks, dim=1)
         full_key = full_value = None
         states = []
         layout = None
@@ -419,6 +568,52 @@ class _KVF(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         """Pipeline dO/dQ and reduce the K/V gradients across query blocks."""
+        if ctx.packed_varlen:
+            key, value, *states = ctx.saved_tensors
+            dk = torch.zeros_like(key, dtype=torch.float32)
+            dv = torch.zeros_like(value, dtype=torch.float32)
+            group = ctx.group
+
+            def compute_packed(index, wait):
+                q_valid, out_valid, lse, cu_q, cu_k, perm, seed, offset = states[8 * index : 8 * (index + 1)]
+                max_q, max_k = ctx.flash_sizes[index]
+                grad_raw = wait()
+                grad_valid = grad_raw[0].index_select(0, perm).contiguous()
+                dq_valid, delta_k, delta_v = _flash_varlen_flat_bwd(
+                    grad_valid,
+                    q_valid,
+                    key,
+                    value,
+                    out_valid,
+                    lse,
+                    cu_q,
+                    cu_k,
+                    max_q,
+                    max_k,
+                    seed,
+                    offset,
+                    scale=ctx.scale,
+                    use_fa3=ctx.use_fa3,
+                )
+                dk.add_(delta_k)
+                dv.add_(delta_v)
+                dq_raw = grad_raw.new_zeros(grad_raw.shape)
+                if perm.numel() > 0:
+                    dq_raw[0].index_copy_(0, perm, dq_valid)
+                return dq_raw
+
+            dq = _process_blocks(
+                grad_output.tensor_split(ctx.blocks, dim=1),
+                ctx.rows,
+                compute_packed,
+                partial(ctx.rows, reverse=True),
+            )
+            dk_padded = F.pad(dk.to(key.dtype).unsqueeze(0), (0, 0, 0, 0, 0, ctx.padding))
+            dv_padded = F.pad(dv.to(value.dtype).unsqueeze(0), (0, 0, 0, 0, 0, ctx.padding))
+            dk_wait = start_ulysses_exchange(dk_padded, group, reverse=True)
+            dv_wait = start_ulysses_exchange(dv_padded, group, reverse=True)
+            return dq, dk_wait(), dv_wait(), None, None, None, None, None, None, None, None, None, None
+
         key, value, indices, *states = ctx.saved_tensors
         dk = torch.zeros_like(key, dtype=torch.float32)
         dv = torch.zeros_like(value, dtype=torch.float32)
@@ -470,7 +665,48 @@ class _KVF(torch.autograd.Function):
 
         dk_wait = reverse_gradient(dk)
         dv_wait = reverse_gradient(dv)
-        return dq, dk_wait(), dv_wait(), None, None, None, None, None, None, None, None, None
+        return dq, dk_wait(), dv_wait(), None, None, None, None, None, None, None, None, None, None
+
+
+class _VarlenFlash(torch.autograd.Function):
+    """Run zero-padding varlen FlashAttention-3 (Hopper) or ATen FlashAttention-2 (Ampere) on [1, S, H, D]."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, cu_q, cu_k, max_q, max_k, scale, use_fa3):
+        q_flat = query.squeeze(0).contiguous()
+        k_flat = key.squeeze(0).contiguous()
+        v_flat = value.squeeze(0).contiguous()
+        out_flat, lse, seed, offset = _flash_varlen_flat_fwd(
+            q_flat, k_flat, v_flat, cu_q, cu_k, max_q, max_k, scale, use_fa3=use_fa3
+        )
+        ctx.scale = scale
+        ctx.use_fa3 = use_fa3
+        ctx.flash_sizes = (max_q, max_k)
+        ctx.save_for_backward(q_flat, k_flat, v_flat, out_flat, lse, cu_q, cu_k, seed, offset)
+        return out_flat.unsqueeze(0)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        q_flat, k_flat, v_flat, out_flat, lse, cu_q, cu_k, seed, offset = ctx.saved_tensors
+        max_q, max_k = ctx.flash_sizes
+        grad_flat = grad_output.squeeze(0).contiguous()
+        dq_flat, dk_flat, dv_flat = _flash_varlen_flat_bwd(
+            grad_flat,
+            q_flat,
+            k_flat,
+            v_flat,
+            out_flat,
+            lse,
+            cu_q,
+            cu_k,
+            max_q,
+            max_k,
+            seed,
+            offset,
+            scale=ctx.scale,
+            use_fa3=ctx.use_fa3,
+        )
+        return dq_flat.unsqueeze(0), dk_flat.unsqueeze(0), dv_flat.unsqueeze(0), None, None, None, None, None, None
 
 
 class _DenseFlash(torch.autograd.Function):
@@ -550,6 +786,35 @@ def can_use_wan_flash_attention(query: torch.Tensor, key: torch.Tensor, value: t
     return major >= 8
 
 
+def varlen_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+) -> torch.Tensor:
+    """Run zero-padding varlen FlashAttention-3 (SM90+) or ATen FlashAttention-2 (SM80+) on [1, S, H, D] inputs."""
+    if query.size(0) != 1 or key.size(0) != 1 or value.size(0) != 1:
+        raise ValueError("Varlen FlashAttention expects packed [1, total_tokens, heads, head_dim] tensors.")
+    head_dim = query.size(-1)
+    if not 0 < head_dim <= 256:
+        raise ValueError("The FlashAttention backend supports head dimensions from 1 to 256.")
+    use_fa3 = should_use_wan_fa3(query.device)
+    scale = head_dim**-0.5
+    padding = padded_wan_head_dim(head_dim, use_fa3=use_fa3) - head_dim
+    if not padding:
+        return _VarlenFlash.apply(
+            query, key, value, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scale, use_fa3
+        )
+    padded = [F.pad(x, (0, padding)) for x in (query, key, value)]
+    return _VarlenFlash.apply(
+        *padded, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scale, use_fa3
+    )[..., :head_dim]
+
+
 def dense_flash_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -574,7 +839,20 @@ def dense_flash_attention(
     return _DenseFlash.apply(*padded, scale, lengths, use_fa3)[..., :head_dim]
 
 
-def kvf_attention(query, key, value, *, key_wait, value_wait, length, blocks, group, lengths=None, use_nvshmem=False):
+def kvf_attention(
+    query,
+    key,
+    value,
+    *,
+    key_wait,
+    value_wait,
+    length,
+    blocks,
+    group,
+    lengths=None,
+    packed_lengths=None,
+    use_nvshmem=False,
+):
     """Apply bidirectional KVF to matching sequence-sharded [B, S, H, D] inputs."""
     if query.ndim != 4 or query.shape != key.shape or query.shape != value.shape:
         raise ValueError("Ulysses KVF requires matching Q/K/V shapes [batch, local_sequence, heads, head_dim].")
@@ -584,8 +862,14 @@ def kvf_attention(query, key, value, *, key_wait, value_wait, length, blocks, gr
             "Ulysses KVF requires a valid sequence length, positive block count, and heads divisible by SP."
         )
 
+    if lengths is not None and packed_lengths is not None:
+        raise ValueError("Choose either dense row lengths or concatenated packed_lengths in KVF.")
     if lengths is not None and (len(lengths) != query.size(0) or min(lengths) < 1 or max(lengths) != length):
         raise ValueError("Dense KVF needs one valid key length per video and the common padded width.")
+    if packed_lengths is not None and (
+        query.size(0) != 1 or min(packed_lengths) < 1 or sum(packed_lengths) != length
+    ):
+        raise ValueError("Packed varlen KVF requires batch=1 and positive segment lengths summing to length.")
 
     head_dim = query.size(-1)
     if not 0 < head_dim <= 256:
@@ -598,7 +882,9 @@ def kvf_attention(query, key, value, *, key_wait, value_wait, length, blocks, gr
         rows = prepare_nvshmem_kvf(group, query.device, block_bytes).start
     padding = padded_wan_head_dim(head_dim, use_fa3=use_fa3) - head_dim
     if not padding:
-        return _KVF.apply(query, key, value, key_wait, value_wait, length, blocks, group, scale, rows, lengths, use_fa3)
+        return _KVF.apply(
+            query, key, value, key_wait, value_wait, length, blocks, group, scale, rows, lengths, packed_lengths, use_fa3
+        )
 
     def pad(tensor):
         return F.pad(tensor, (0, padding))
@@ -617,6 +903,7 @@ def kvf_attention(query, key, value, *, key_wait, value_wait, length, blocks, gr
         scale,
         rows,
         lengths,
+        packed_lengths,
         use_fa3,
     )
     return output[..., :head_dim]

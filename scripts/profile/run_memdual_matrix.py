@@ -128,8 +128,8 @@ def parse_args():
     parser.add_argument(
         "--boundary-tolerance",
         type=float,
-        default=0.10,
-        help="Relative saturation tolerance on 1 - T(bs=2)/(2*T(bs=1)) for long_boundary (default: 0.10).",
+        default=0.04,
+        help="Relative saturation tolerance on 1 - T(bs=2)/(2*T(bs=1)) for long_boundary (default: 0.04).",
     )
     parser.add_argument(
         "--ib-contention-gbps",
@@ -566,12 +566,19 @@ def write_config(
     )
     padded_longest = math.ceil(longest / ulysses_size) * ulysses_size
     reference_length = longest
-    if Path(workload).parts[0] == "synthetic_short_skew":
+    workload_group = Path(workload).parts[0]
+    if workload_group in ("synthetic_trace", "synthetic_short_skew"):
         # Rare long samples can change the observed maximum. Fix the capacity and
         # long-sequence boundary across mixtures using the duration ceiling.
         pt, ph, pw = model.patch_size
         max_frames = latent_frames(model, args.trace_max_seconds * VIDEO_FPS)
-        reference_length = (max_frames // pt) * (synthetic["latent_height"] // ph) * (synthetic["latent_width"] // pw)
+        ceiling_length = (max_frames // pt) * (synthetic["latent_height"] // ph) * (synthetic["latent_width"] // pw)
+        reference_length = max(longest, ceiling_length)
+    elif workload_group == "metadata":
+        pt, ph, pw = model.patch_size
+        max_frames = latent_frames(model, math.ceil(args.metadata_max_seconds) * VIDEO_FPS)
+        ceiling_length = (max_frames // pt) * (synthetic["latent_height"] // ph) * (synthetic["latent_width"] // pw)
+        reference_length = max(longest, ceiling_length)
     budget = (
         args.max_pack_tokens
         if args.max_pack_tokens is not None
@@ -954,9 +961,13 @@ def compute_physical_fixed_targets(
     pt, ph, pw = model.patch_size
     spatial_tokens = (synthetic["latent_height"] // ph) * (synthetic["latent_width"] // pw)
     reference_length = longest
-    if Path(workload).parts[0] == "synthetic_short_skew":
+    workload_group = Path(workload).parts[0]
+    if workload_group in ("synthetic_trace", "synthetic_short_skew"):
         max_frames = latent_frames(model, args.trace_max_seconds * VIDEO_FPS)
-        reference_length = (max_frames // pt) * spatial_tokens
+        reference_length = max(longest, (max_frames // pt) * spatial_tokens)
+    elif workload_group == "metadata":
+        max_frames = latent_frames(model, math.ceil(args.metadata_max_seconds) * VIDEO_FPS)
+        reference_length = max(longest, (max_frames // pt) * spatial_tokens)
     budget = (
         args.max_pack_tokens
         if args.max_pack_tokens is not None
@@ -1237,8 +1248,8 @@ def select_fixed_targets(args, configs):
             for path, _, _, _ in cases:
                 result_path = tuning / path.parent.relative_to(args.out_dir) / f"baseline.node{args.node_rank}.json"
                 metrics = json.loads(result_path.read_text())
-                if metrics.get("video_execution") != "dense_rows":
-                    raise ValueError(f"Expected dense video execution for fixed-target tuning in {result_path}.")
+                if metrics.get("video_execution") != "varlen_concat":
+                    raise ValueError(f"Expected varlen_concat execution for fixed-target tuning in {result_path}.")
                 elapsed = metrics["makespan_seconds"]
                 if not math.isfinite(elapsed) or elapsed <= 0 or metrics["samples"] < 1:
                     raise ValueError(f"Invalid fixed-target tuning measurement in {result_path}")
@@ -1316,8 +1327,9 @@ def plot_packing_results(args, configs):
             seconds, normalized = [], []
             for mix, row in mixtures.items():
                 anchor = anchors[mix]
-                if row.get("video_execution") != "dense_rows" or anchor.get("video_execution") != "dense_rows":
-                    raise ValueError(f"Regenerate {directory}/{mix} with dense video execution before plotting.")
+                expected_exec = "dense_rows" if label == "Compute-Aware Bucketing" else "varlen_concat"
+                if row.get("video_execution") != expected_exec or anchor.get("video_execution") != "varlen_concat":
+                    raise ValueError(f"Regenerate {directory}/{mix} with matching video execution before plotting.")
                 if (row["workload_digest"], row["samples"]) != (anchor["workload_digest"], anchor["samples"]):
                     raise ValueError(f"{label} and Anchor measured different inputs for {directory}/{mix}.")
                 seconds.append(row["makespan_seconds"])

@@ -34,8 +34,8 @@ class BoundaryProfileConfig:
         default=8, metadata={"help": "Number of pairable candidate sequence lengths to probe."}
     )
     tolerance: float = field(
-        default=0.10,
-        metadata={"help": "Relative tolerance on 1 - T(bs=2)/(2*T(bs=1)) for compute saturation (default: 0.10)."},
+        default=0.04,
+        metadata={"help": "Relative tolerance on 1 - T(bs=2)/(2*T(bs=1)) for compute saturation (default: 0.04)."},
     )
     min_seconds: float = field(default=2.0, metadata={"help": "Shortest video duration in seconds at target_fps."})
     max_seconds: float = field(default=35.0, metadata={"help": "Longest video duration in seconds at target_fps."})
@@ -240,7 +240,7 @@ def plot_boundary_profile(profile: dict, output_path: Path) -> None:
             [row["tokens"] for row in pair_points],
             [row["bs2_median_ms"] for row in pair_points],
             "s-",
-            label="Measured bs=2 (dense_rows)",
+            label="Measured bs=2 (varlen_concat)",
         )
     a, b, c = profile["fit_ms_coefficients"]
     if tokens:
@@ -362,7 +362,7 @@ def run_boundary_profile(args: BoundaryProfileArguments) -> dict:
             "reference_gpu": REFERENCE_GPU,
             "host": socket.gethostname(),
             "gpu_name": torch.cuda.get_device_name(trainer.base.device),
-            "video_execution": "dense_rows",
+            "video_execution": "varlen_concat",
             "attention_kernel": active_wan_flash_kernel_name(trainer.base.device),
             "dp_size": parallel.dp_size,
             "ulysses_size": parallel.ulysses_size,

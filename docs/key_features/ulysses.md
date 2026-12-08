@@ -543,8 +543,9 @@ peer. For manual launches, pass the same size on both nodes.
 Set node-specific NVSHMEM network variables on each host.
 
 For planned workloads the benchmark reserves the symmetric payload before
-warmup using the largest Q block across all planned dense microbatches,
-including batch size, Ulysses alignment and head-dimension padding. For
+warmup using the largest Q block across all planned microbatches (concatenated
+token length for `varlen_concat` packing modes, or padded batch rows for
+`bucketing`), including Ulysses alignment and head-dimension padding. For
 fixed-size synthetic and metadata runs it uses the configured microbatch
 size and the longest input. Per rank the buffer size is eight times the largest
 rank-local Q block in bytes, plus 64 bytes for signals. `--benchmark.kvf_query_blocks`
@@ -740,16 +741,21 @@ for the baseline. The metadata KVF-only comparison also uses one video
 per microbatch for both KVF and its Async Ulysses baseline.
 For mixed-length workloads, `bucketing`, `spfhp`, `bfd` and Fixed Target use the same
 Async Ulysses attention backend as `anchor`. The end-to-end `combined` mode
-adds KVF to Anchor Batching. Every strategy executes native dense video rows.
-A microbatch shares one spatial grid and conditioning shape. Its token cost is
-the number of videos times the SP-rounded length of its longest video. All
-planners enforce this padded cost against the same capacity. Each video keeps
-its own attention and loss boundaries. Mixed-length KVF and all non-KVF Ulysses modes (`baseline`, `anchor`, `bucketing`, `spfhp`, `bfd`, and Fixed Target) execute the same ATen FlashAttention kernel (`aten._scaled_dot_product_flash_attention` for uniform batches and key-compacted varlen `aten._flash_attention_forward` for unequal-length batches), avoiding fallback to `EFFICIENT_ATTENTION`. The JSON fields
-`video_execution: dense_rows` and `attention_kernel: aten_flash_attention` identify measurements made with this layout.
+adds KVF to Anchor Batching. Sequence-packing strategies (`anchor`, `combined`,
+`spfhp`, `bfd`, and Fixed Target) execute fused zero-padding sequence
+concatenation (`video_execution: varlen_concat`) under the additive token budget
+`sum(SP_round(s_i)) <= Smax`, launching a single Ulysses collective and a single
+`cu_seqlens` varlen FlashAttention kernel per layer while preserving exact
+per-video attention and loss boundaries. Compute-Aware Bucketing (`bucketing`)
+executes native dense video rows (`video_execution: dense_rows`) under
+`len(batch) * max(SP_round(s_i)) <= Smax`. All modes dispatch FlashAttention-3
+(`attention_kernel: flash_attention_3`) on Hopper (SM90+) and ATen
+FlashAttention-2 (`attention_kernel: aten_flash_attention_2`) on Ampere (SM80).
 
-SPFHP and BFD retain their offline ordering and pack-selection rules, with
-dense shape and capacity constraints applied when extending a pack. Neither
-scheduler uses predicted attention work when assigning packs to DP replicas.
+SPFHP and BFD retain their offline ordering and pack-selection rules under the
+additive SP-rounded token budget. Neither
+scheduler uses predicted attention work when assigning packs to DP replicas in
+native mode (`-random` and `-cost` DP-pairing ablations are also recorded).
 
 - **Compute-Aware Bucketing** (`bucketing`) forms dense video batches at a
   common spatial grid and text shape. The default bucket spans eight temporal

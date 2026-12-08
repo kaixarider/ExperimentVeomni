@@ -531,8 +531,13 @@ def run_sweep(args, configs, fabrics, launch, select_cases=None):
                             workload = config.parent.relative_to(args.out_dir)
                             for mode in modes:
                                 result = json.loads((directory / workload / f"{mode}.json").read_text())
-                                if result.get("video_execution") != "dense_rows":
-                                    raise ValueError(f"Expected dense video execution for {workload}/{mode}.")
+                                expected_exec = (
+                                    "dense_rows" if mode.partition("-")[0] == "bucketing" else "varlen_concat"
+                                )
+                                if result.get("video_execution") != expected_exec:
+                                    raise ValueError(
+                                        f"Expected {expected_exec} video execution for {workload}/{mode}."
+                                    )
                                 rows.append(
                                     dict(
                                         link=link,

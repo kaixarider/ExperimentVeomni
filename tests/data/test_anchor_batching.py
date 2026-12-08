@@ -5,7 +5,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from scripts.profile.memdual_packing import bucket_rounds, capacity_rounds, dense_pack_cost, packing_plan_stats
+from scripts.profile.memdual_packing import (
+    bucket_rounds,
+    capacity_rounds,
+    dense_pack_cost,
+    packing_plan_stats,
+    varlen_pack_cost,
+)
 from veomni.data.diffusion.anchor_batching import (
     AnchorBatchingConfig,
     AnchorStepSampler,
@@ -45,7 +51,14 @@ def test_capacity_baselines_preserve_samples_and_sp_budget_when_aligning_dp(mode
     assert sorted(tail + [i for row in rounds for pack in row for i in pack]) == list(range(len(lengths)))
     assert all(len(row) == 3 for row in rounds)
     assert all(
-        pack and len(pack) * max((lengths[i] + 1) // 2 * 2 for i in pack) <= 12 for row in rounds for pack in row
+        pack and sum((lengths[i] + 1) // 2 * 2 for i in pack) <= 12 for row in rounds for pack in row
+    )
+    dense_rounds, dense_tail = capacity_rounds(lengths, 12, 3, 2, 42, mode, [0] * len(lengths), dense=True)
+    assert sorted(dense_tail + [i for row in dense_rounds for pack in row for i in pack]) == list(range(len(lengths)))
+    assert all(
+        pack and len(pack) * max((lengths[i] + 1) // 2 * 2 for i in pack) <= 12
+        for row in dense_rounds
+        for pack in row
     )
     stats = packing_plan_stats([[[0], [1, 2, 3, 4]]], [8, 2, 2, 2, 2], 1, 8)
     assert stats["mean_token_fill"] == 1
@@ -78,7 +91,7 @@ def test_makespan_covers_same_rows_across_packing_strategies():
     config = AnchorBatchingConfig("unused", long_boundary=8, max_pack_tokens=14, window_size=6)
     trainer = object.__new__(MemDualBenchmarkTrainer)
     bench = BenchmarkConfig(data_source="real", measure_makespan=True)
-    args = SimpleNamespace(benchmark=bench, train=SimpleNamespace(seed=42))
+    args = SimpleNamespace(benchmark=bench, data=SimpleNamespace(anchor_batching=config), train=SimpleNamespace(seed=42))
     shapes = [1, 2] * 5
     rows = [
         [{"latents": torch.empty(1, 1, n, 1, 1), "context": torch.empty(1, shape, 4)}]
@@ -104,12 +117,17 @@ def test_makespan_covers_same_rows_across_packing_strategies():
         rounds, tail = trainer._plan_packed_rounds(lengths, 3, 2, config)
         assert sorted(i for group in rounds for pack in group for i in pack) == list(range(9))
         assert all(len(group) == 3 for group in rounds)
+        uses_dense = mode == "bucketing"
         for group in rounds:
             for pack in group:
-                assert len({shapes[i] for i in pack}) == 1
-                assert len(pack) * max((lengths[i] + 1) // 2 * 2 for i in pack) <= 14
+                if uses_dense:
+                    assert len({shapes[i] for i in pack}) == 1
+                    assert len(pack) * max((lengths[i] + 1) // 2 * 2 for i in pack) <= 14
+                else:
+                    assert sum((lengths[i] + 1) // 2 * 2 for i in pack) <= 14
         if mode not in ("kvf", "baseline") or target is not None:
             native_packs = sorted(tuple(pack) for group in rounds for pack in group)
+            cost_fn = dense_pack_cost if uses_dense else varlen_pack_cost
             for pairing in ("random", "cost"):
                 bench.dp_pairing = pairing
                 paired, paired_tail = trainer._plan_packed_rounds(lengths, 3, 2, config)
@@ -118,7 +136,7 @@ def test_makespan_covers_same_rows_across_packing_strategies():
                 assert paired_tail == tail
                 if pairing == "cost":
                     costs = [
-                        dense_pack_cost([lengths[i] for i in pack], config.runtime_coefficients)
+                        cost_fn([lengths[i] for i in pack], config.runtime_coefficients)
                         for group in paired
                         for pack in group
                     ]
@@ -128,7 +146,7 @@ def test_makespan_covers_same_rows_across_packing_strategies():
             bench.dp_pairing = "native"
         batch = {}
         trainer._configure_video_batch(batch)
-        assert batch == {"batch_videos": True}
+        assert batch == ({"batch_videos": True} if uses_dense else {"pack_samples": True})
         assert tail == [9]
         digests.add(trainer.workload_digest)
     assert len(digests) == 1
@@ -372,15 +390,31 @@ def test_physical_fixed_targets_and_oracle_lower_bound(monkeypatch):
         # Low regime (~9% of S_max^2) must sit strictly below High regime (S_max^2) on both T2V and TI2V.
         assert 0.05 < values[0] / values[-1] < 0.25
 
-    # Verify Oracle Lower Bound never exceeds any feasible DP=2 schedule's planned runtime cost.
+    # Verify Oracle Lower Bound never exceeds any feasible DP=2 schedule's planned runtime cost (varlen & dense).
     lengths = [16, 15, 10, 4, 3, 3, 2, 2, 2, 2]
     config = AnchorBatchingConfig("unused", long_boundary=10, max_pack_tokens=16, window_size=16)
+    anchor_varlen, _ = plan_anchor_rounds(lengths, 2, 2, config)
+    bfd_varlen, _ = capacity_rounds(lengths, 16, 2, 2, 42, "bfd")
+    assert packing_plan_stats(anchor_varlen, lengths, 2, 16, config.runtime_coefficients)["plan_over_oracle_lb_ratio"] >= 1.0 - 1e-9
+    assert packing_plan_stats(bfd_varlen, lengths, 2, 16, config.runtime_coefficients)["plan_over_oracle_lb_ratio"] >= 1.0 - 1e-9
+
     anchor_rounds, _ = plan_anchor_rounds(lengths, 2, 2, config, dense_shapes=[(1, 1)] * len(lengths))
-    spfhp_rounds, _ = capacity_rounds(lengths, 16, 2, 2, 42, "spfhp", [(1, 1)] * len(lengths))
-    anchor_stats = packing_plan_stats(anchor_rounds, lengths, 2, 16, config.runtime_coefficients)
-    spfhp_stats = packing_plan_stats(spfhp_rounds, lengths, 2, 16, config.runtime_coefficients)
+    spfhp_rounds, _ = capacity_rounds(lengths, 16, 2, 2, 42, "spfhp", [(1, 1)] * len(lengths), dense=True)
+    anchor_stats = packing_plan_stats(anchor_rounds, lengths, 2, 16, config.runtime_coefficients, dense=True)
+    spfhp_stats = packing_plan_stats(spfhp_rounds, lengths, 2, 16, config.runtime_coefficients, dense=True)
     assert anchor_stats["plan_over_oracle_lb_ratio"] >= 1.0 - 1e-9
     assert spfhp_stats["plan_over_oracle_lb_ratio"] >= 1.0 - 1e-9
+
+    # Verify Anchor Batching prevents bottleneck pollution while absorbing short shadow fillers under varlen.
+    skew_lengths = [12, 8, 3, 3, 3, 3]
+    skew_cfg = AnchorBatchingConfig("unused", long_boundary=8, max_pack_tokens=15, window_size=16)
+    anc_skew, _ = plan_anchor_rounds(skew_lengths, 2, 1, skew_cfg)
+    # Rank 0 isolates the bottleneck [12] (cost 144), while Rank 1 packs [8, 3, 3] (tokens=14<=15, cost=82<=144)!
+    assert [ [skew_lengths[i] for i in p] for p in anc_skew[0] ] == [[12], [8, 3, 3]]
+    bfd_skew, _ = capacity_rounds(skew_lengths, 15, 2, 1, 42, "bfd")
+    bfd_packs = sorted([skew_lengths[i] for i in p] for g in bfd_skew for p in g)
+    # BFD pollutes the bottleneck 12 with a 3 ([12, 3], cost 153 > 144)!
+    assert [12, 3] in bfd_packs or [3, 12] in [sorted(p) for p in bfd_packs]
 
     # Verify Hopper SM90+ -> FA3 and Ampere SM80 -> FA2 dispatch contract without touching GPUs.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (8, 0))

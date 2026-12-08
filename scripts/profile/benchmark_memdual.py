@@ -260,7 +260,7 @@ class SyntheticWanRuntime(DiTModelRuntime):
         self.condition_model = SyntheticWanCondition(config)
 
 
-def _fixed_target_rounds(lengths, config, target, dp_size, sp_size, geometries, seed=42):
+def _fixed_target_rounds(lengths, config, target, dp_size, sp_size, geometries=None, seed=42, *, dense=False):
     """Greedily form microbatches under one fixed runtime target and dispatch shuffled packs across DP."""
     costs = [(length + sp_size - 1) // sp_size * sp_size for length in lengths]
     if any(type(length) is not int or length <= 0 for length in lengths) or any(
@@ -275,20 +275,28 @@ def _fixed_target_rounds(lengths, config, target, dp_size, sp_size, geometries, 
     remaining = []
     for start in range(0, len(lengths), config.window_size):
         remaining.extend(range(start, min(len(lengths), start + config.window_size)))
-        remaining.sort(key=lengths.__getitem__, reverse=True)
+        if dense:
+            remaining.sort(key=lengths.__getitem__, reverse=True)
         while remaining:
             first, *remaining = remaining
             pack = [first]
+            tokens = costs[first]
+            longest = costs[first]
             runtime = var_runtimes[first]
             # An over-target individual sample runs as a singleton.
             skipped = []
             for index in remaining:
-                if (
-                    geometries[first] == geometries[index]
-                    and (len(pack) + 1) * costs[first] <= config.max_pack_tokens
-                    and runtime + var_runtimes[index] <= var_target
-                ):
+                if dense:
+                    fits_memory = (
+                        (geometries is None or geometries[first] == geometries[index])
+                        and (len(pack) + 1) * max(longest, costs[index]) <= config.max_pack_tokens
+                    )
+                else:
+                    fits_memory = tokens + costs[index] <= config.max_pack_tokens
+                if fits_memory and runtime + var_runtimes[index] <= var_target:
                     pack.append(index)
+                    tokens += costs[index]
+                    longest = max(longest, costs[index])
                     runtime += var_runtimes[index]
                 else:
                     skipped.append(index)
@@ -378,9 +386,9 @@ class MemDualBenchmarkTrainer(DiTTrainer):
         selected = lengths[:count]
         dataset = self.base.train_dataset
         _, ph, pw = self.base.model.model_config.patch_size
-        if bench.mode in ("baseline", "kvf") and bench.fixed_target_runtime is None:
-            # Each video already has its own microbatch. Avoid loading all real latents for shape metadata.
-            geometries = [()] * count
+        uses_dense_rows = bench.mode == "bucketing"
+        if not uses_dense_rows:
+            geometries = None
         elif bench.data_source == "real":
             geometries = []
             for i in range(count):
@@ -391,20 +399,20 @@ class MemDualBenchmarkTrainer(DiTTrainer):
             geometries = [(dataset.height // ph, dataset.width // pw)] * count
         widths = [(length + sp_size - 1) // sp_size * sp_size for length in selected]
         if any(width > config.max_pack_tokens for width in widths):
-            raise ValueError("An individual video exceeds the SP-rounded dense token budget.")
+            raise ValueError("An individual video exceeds the SP-rounded token budget.")
         if bench.mode == "bucketing":
             rounds, tail, self.bucket_plan = bucket_rounds(
                 selected, geometries, bench.bucket_width, config, dp_size, sp_size, args.train.seed
             )
         elif bench.mode in ("spfhp", "bfd"):
             rounds, tail = capacity_rounds(
-                selected, config.max_pack_tokens, dp_size, sp_size, args.train.seed, bench.mode, geometries
+                selected, config.max_pack_tokens, dp_size, sp_size, args.train.seed, bench.mode
             )
         elif bench.mode in ("anchor", "combined"):
-            rounds, tail = plan_anchor_rounds(selected, dp_size, sp_size, config, dense_shapes=geometries)
+            rounds, tail = plan_anchor_rounds(selected, dp_size, sp_size, config)
         elif bench.fixed_target_runtime is not None:
             rounds, tail = _fixed_target_rounds(
-                selected, config, bench.fixed_target_runtime, dp_size, sp_size, geometries, args.train.seed
+                selected, config, bench.fixed_target_runtime, dp_size, sp_size, seed=args.train.seed
             )
         else:
             rounds = [
@@ -420,13 +428,24 @@ class MemDualBenchmarkTrainer(DiTTrainer):
         is_anchor = bench.mode in ("anchor", "combined")
         if bench.dp_pairing == "cost" or (bench.dp_pairing == "random" and is_anchor):
             rounds = pair_microbatches(
-                rounds, selected, dp_size, config.runtime_coefficients, bench.dp_pairing, args.train.seed
+                rounds,
+                selected,
+                dp_size,
+                config.runtime_coefficients,
+                bench.dp_pairing,
+                args.train.seed,
+                dense=uses_dense_rows,
             )
         for group in rounds:
             for pack in group:
-                tokens = len(pack) * max(widths[i] for i in pack)
-                if tokens > config.max_pack_tokens or any(geometries[i] != geometries[pack[0]] for i in pack):
-                    raise RuntimeError(f"{bench.mode} produced an incompatible dense microbatch: {pack}.")
+                if uses_dense_rows:
+                    tokens = len(pack) * max(widths[i] for i in pack)
+                    if tokens > config.max_pack_tokens or any(geometries[i] != geometries[pack[0]] for i in pack):
+                        raise RuntimeError(f"{bench.mode} produced an incompatible dense microbatch: {pack}.")
+                else:
+                    tokens = sum(widths[i] for i in pack)
+                    if tokens > config.max_pack_tokens:
+                        raise RuntimeError(f"{bench.mode} produced an over-budget varlen microbatch: {pack}.")
         if not bench.measure_makespan:
             return rounds, tail
         if sorted(i for group in rounds for pack in group for i in pack) != list(range(count)):
@@ -442,7 +461,10 @@ class MemDualBenchmarkTrainer(DiTTrainer):
         return rounds, list(range(count, len(lengths)))
 
     def _configure_video_batch(self, micro_batch):
-        micro_batch["batch_videos"] = True
+        if self.base.args.benchmark.mode == "bucketing":
+            micro_batch["batch_videos"] = True
+        else:
+            super()._configure_video_batch(micro_batch)
 
     def on_step_begin(self, micro_batches=None):
         """Count each offline sample once across its Ulysses group."""
@@ -521,8 +543,11 @@ def _reserve_benchmark_kvf(trainer, bench):
     if trainer.base.args.data.anchor_batching is not None:
         size = [None]
         if dist.get_rank() == 0:
+            uses_dense_rows = bench.mode == "bucketing"
             size[0] = max(
                 required_bytes(len(pack), max(trainer.anchor_lengths[i] for i in pack))
+                if uses_dense_rows
+                else required_bytes(1, sum(trainer.anchor_lengths[i] for i in pack))
                 for group in trainer.anchor_sampler.rounds
                 for pack in group
             )
@@ -588,9 +613,10 @@ def run_benchmark(trainer, bench):
     samples = sum(row[1] for row in rank_stats)
     kvf_backend = _kvf_backend(trainer.base.args.model)
     uses_anchor = bench.mode in ("anchor", "combined")
+    uses_dense_rows = bench.mode == "bucketing"
     result = {
         "mode": bench.mode,
-        "video_execution": "dense_rows",
+        "video_execution": "dense_rows" if uses_dense_rows else "varlen_concat",
         "reference_gpu": REFERENCE_GPU,
         "data_source": bench.data_source,
         "model_config_path": getattr(trainer.base.args.model, "config_path", None),
@@ -667,6 +693,7 @@ def run_benchmark(trainer, bench):
             parallel.sp_size,
             trainer.base.args.data.anchor_batching.max_pack_tokens,
             trainer.base.args.data.anchor_batching.runtime_coefficients,
+            dense=uses_dense_rows,
         )
 
     if rank == 0 and bench.mode == "bucketing":

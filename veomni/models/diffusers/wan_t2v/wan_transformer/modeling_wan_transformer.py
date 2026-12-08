@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import accumulate
 from types import SimpleNamespace
 
 import torch
@@ -21,7 +22,11 @@ from transformers.modeling_outputs import ModelOutput
 
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.ops import VeomniOp
-from veomni.ops.kernels.attention.kvf import can_use_wan_flash_attention, dense_flash_attention
+from veomni.ops.kernels.attention.kvf import (
+    can_use_wan_flash_attention,
+    dense_flash_attention,
+    varlen_flash_attention,
+)
 from veomni.ops.kernels.rms_norm.standard import eager as _eager_rms_norm
 from veomni.ops.registry import OpEntry, SavedState
 
@@ -53,8 +58,22 @@ class _DenseVideoMask:
     lengths: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class _PackedVideoLayout:
+    lengths: tuple[int, ...]
+    context_lengths: tuple[int, ...]
+    total_length: int
+    cu_seqlens: torch.Tensor
+    max_seqlen: int
+    cu_local_q: torch.Tensor
+    max_local_q: int
+    valid_local_q: int
+    cu_context_k: torch.Tensor
+    max_context_k: int
+
+
 _DENSE_VIDEO_MASK: ContextVar[_DenseVideoMask | None] = ContextVar("wan_dense_video_mask", default=None)
-_PACKED_SHARD_LENGTHS: ContextVar[tuple[int, ...]] = ContextVar("wan_packed_shard_lengths", default=())
+_PACKED_VIDEO_LAYOUT: ContextVar[_PackedVideoLayout | None] = ContextVar("wan_packed_video_layout", default=None)
 
 
 class WanAttentionKernelModule:
@@ -228,6 +247,32 @@ class WanSPAttnProcessor(WanAttnProcessor):
         key_length: int | None = None,
         video_self_attention: bool = False,
     ) -> torch.Tensor:
+        packed = _PACKED_VIDEO_LAYOUT.get() if video_self_attention else None
+        if (
+            packed is not None
+            and skip_ulysses
+            and attention_mask is None
+            and isinstance(self.veomni_attn, VeomniOp)
+            and self.veomni_attn.impl
+            in (
+                "veomni_sdpa",
+                "sdpa",
+                "veomni_flash_attention_2",
+                "flash_attention_2",
+                "veomni_flash_attention_3",
+                "flash_attention_3",
+            )
+            and can_use_wan_flash_attention(query, key, value)
+        ):
+            return varlen_flash_attention(
+                query,
+                key,
+                value,
+                cu_seqlens_q=packed.cu_seqlens,
+                cu_seqlens_k=packed.cu_seqlens,
+                max_seqlen_q=packed.max_seqlen,
+                max_seqlen_k=packed.max_seqlen,
+            )
         dense = _DENSE_VIDEO_MASK.get() if video_self_attention else None
         if (
             skip_ulysses
@@ -340,6 +385,7 @@ class WanSPAttnProcessor(WanAttnProcessor):
         key_wait = start_ulysses_exchange(key, group)
         query = _wan_apply_rotary(attn.norm_q(attn.to_q(hidden_states)).unflatten(2, (attn.heads, -1)), *rotary_shard)
         dense = _DENSE_VIDEO_MASK.get()
+        packed = _PACKED_VIDEO_LAYOUT.get()
         output = self.kvf(
             query,
             key,
@@ -349,10 +395,83 @@ class WanSPAttnProcessor(WanAttnProcessor):
             length=length,
             blocks=self.kvf_query_blocks,
             lengths=dense.lengths if dense is not None else None,
+            packed_lengths=packed.lengths if packed is not None else None,
             group=group,
         )
         output = output.flatten(2, 3).to(_get_weight_dtype(attn.to_out[0]))
         return attn.to_out[1](attn.to_out[0](output))
+
+    def _packed_cross_attention(
+        self,
+        attn: WanAttention,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        packed: _PackedVideoLayout,
+    ) -> torch.Tensor:
+        encoder_hidden_states_img = None
+        cu_img_k = None
+        max_img_k = 0
+        cu_txt_k = packed.cu_context_k
+        max_txt_k = packed.max_context_k
+        if attn.add_k_proj is not None:
+            chunks = encoder_hidden_states.split(packed.context_lengths, dim=1)
+            img_chunks = [chunk[:, :-512] for chunk in chunks]
+            txt_chunks = [chunk[:, -512:] for chunk in chunks]
+            img_lens = [chunk.size(1) for chunk in img_chunks]
+            encoder_hidden_states_img = torch.cat(img_chunks, dim=1)
+            encoder_hidden_states = torch.cat(txt_chunks, dim=1)
+            cu_img_k = torch.tensor(list(accumulate(img_lens, initial=0)), device=hidden_states.device, dtype=torch.int32)
+            max_img_k = max(img_lens)
+            cu_txt_k = (
+                torch.arange(len(txt_chunks) + 1, device=hidden_states.device, dtype=torch.int32) * 512
+            )
+            max_txt_k = 512
+
+        query, key, value = _get_qkv_projections(attn, hidden_states, encoder_hidden_states)
+        query = attn.norm_q(query).unflatten(2, (attn.heads, -1))
+        key = attn.norm_k(key).unflatten(2, (attn.heads, -1))
+        value = value.unflatten(2, (attn.heads, -1))
+        if self._use_flash:
+            _assert_wan_flash_attention_bf16(query, key, value, attn)
+
+        valid_q = packed.valid_local_q
+        q_valid = query[:, :valid_q]
+        tail_pad = query.size(1) - valid_q
+
+        hidden_states_img = None
+        if encoder_hidden_states_img is not None:
+            key_img, value_img = _get_added_kv_projections(attn, encoder_hidden_states_img)
+            key_img = attn.norm_added_k(key_img).unflatten(2, (attn.heads, -1))
+            value_img = value_img.unflatten(2, (attn.heads, -1))
+            img_out = varlen_flash_attention(
+                q_valid,
+                key_img,
+                value_img,
+                cu_seqlens_q=packed.cu_local_q,
+                cu_seqlens_k=cu_img_k,
+                max_seqlen_q=packed.max_local_q,
+                max_seqlen_k=max_img_k,
+            )
+            if tail_pad:
+                img_out = F.pad(img_out, (0, 0, 0, 0, 0, tail_pad))
+            hidden_states_img = img_out.flatten(2, 3).type_as(query)
+
+        out = varlen_flash_attention(
+            q_valid,
+            key,
+            value,
+            cu_seqlens_q=packed.cu_local_q,
+            cu_seqlens_k=cu_txt_k,
+            max_seqlen_q=packed.max_local_q,
+            max_seqlen_k=max_txt_k,
+        )
+        if tail_pad:
+            out = F.pad(out, (0, 0, 0, 0, 0, tail_pad))
+        hidden_states_out = out.flatten(2, 3).type_as(query)
+        if hidden_states_img is not None:
+            hidden_states_out = hidden_states_out + hidden_states_img
+        hidden_states_out = hidden_states_out.to(_get_weight_dtype(attn.to_out[0]))
+        return attn.to_out[1](attn.to_out[0](hidden_states_out))
 
     def __call__(
         self,
@@ -363,20 +482,54 @@ class WanSPAttnProcessor(WanAttnProcessor):
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """Run Wan attention separately for each independent video in a pack."""
-        shard_lengths = _PACKED_SHARD_LENGTHS.get()
-        if not shard_lengths:
+        """Run Wan attention across packed or single video sequences."""
+        packed = _PACKED_VIDEO_LAYOUT.get()
+        if packed is None:
             return self._forward_sample(attn, hidden_states, encoder_hidden_states, attention_mask, rotary_emb)
+
+        use_fused_varlen = (
+            attention_mask is None
+            and isinstance(self.veomni_attn, VeomniOp)
+            and self.veomni_attn.impl
+            in (
+                "veomni_sdpa",
+                "sdpa",
+                "veomni_flash_attention_2",
+                "flash_attention_2",
+                "veomni_flash_attention_3",
+                "flash_attention_3",
+            )
+            and hidden_states.is_cuda
+            and hidden_states.dtype in (torch.float16, torch.bfloat16)
+            and torch.cuda.get_device_capability(hidden_states.device)[0] >= 8
+        )
+        if use_fused_varlen:
+            if encoder_hidden_states is not None:
+                return self._packed_cross_attention(attn, hidden_states, encoder_hidden_states, packed)
+            return self._forward_sample(attn, hidden_states, None, attention_mask, rotary_emb)
+
+        if get_parallel_state().sp_enabled:
+            raise RuntimeError("Packed Wan sequence parallelism requires CUDA SM80+ bf16/fp16 FlashAttention.")
+        contexts = (
+            encoder_hidden_states.split(packed.context_lengths, dim=1)
+            if encoder_hidden_states is not None
+            else None
+        )
+        rotary_parts = (
+            tuple( zip(*(freq.split(packed.lengths, dim=1) for freq in rotary_emb)) )
+            if rotary_emb is not None
+            else None
+        )
         return torch.cat(
             [
                 self._forward_sample(
                     attn,
                     shard,
-                    encoder_hidden_states[index] if encoder_hidden_states is not None else None,
+                    contexts[index] if contexts is not None else None,
                     attention_mask,
-                    rotary_emb[index] if rotary_emb is not None else None,
+                    rotary_parts[index] if rotary_parts is not None else None,
                 )
-                for index, shard in enumerate(hidden_states.split(shard_lengths, dim=1))
+                for index, shard in enumerate(hidden_states.split(packed.lengths, dim=1))
             ],
             dim=1,
         )
@@ -507,7 +660,7 @@ class WanSPAttnProcessor(WanAttnProcessor):
         return hidden_states_out
 
 
-def _wan_block_ckpt_wrapper(block, shard_lengths=(), bucket_mask=None):
+def _wan_block_ckpt_wrapper(block, packed_layout: _PackedVideoLayout | None = None, bucket_mask=None):
     """Return a callable compatible with VeOmni's gradient checkpointing.
 
     VeOmni's ``_gradient_checkpointing_func`` passes an ``early_stop`` kwarg that
@@ -516,10 +669,10 @@ def _wan_block_ckpt_wrapper(block, shard_lengths=(), bucket_mask=None):
     """
 
     def custom_forward(*args, early_stop=None, **kwargs):
-        if not shard_lengths and bucket_mask is None:
+        if packed_layout is None and bucket_mask is None:
             return block(*args, **kwargs)
-        state = _PACKED_SHARD_LENGTHS if shard_lengths else _DENSE_VIDEO_MASK
-        token = state.set(shard_lengths if shard_lengths else bucket_mask)
+        state = _PACKED_VIDEO_LAYOUT if packed_layout is not None else _DENSE_VIDEO_MASK
+        token = state.set(packed_layout if packed_layout is not None else bucket_mask)
         try:
             return block(*args, **kwargs)
         finally:
@@ -536,6 +689,8 @@ def _prepare_wan_sample(
     encoder_hidden_states_image: torch.Tensor | None = None,
     image_latents: torch.Tensor | None = None,
     mask: torch.Tensor | None = None,
+    *,
+    slice_sp: bool = True,
 ):
     parallel_state = get_parallel_state()
     if parallel_state.cp_enabled:
@@ -602,7 +757,7 @@ def _prepare_wan_sample(
     if encoder_hidden_states_image is not None:
         encoder_hidden_states = torch.concat([encoder_hidden_states_image, encoder_hidden_states], dim=1)
 
-    if parallel_state.sp_enabled:
+    if slice_sp and parallel_state.sp_enabled:
         hidden_states = slice_input_tensor(hidden_states, dim=1, group=parallel_state.sp_group)
 
         if ts_seq_len is not None:
@@ -623,13 +778,19 @@ def _prepare_wan_sample(
 
 
 def _run_wan_blocks(
-    self, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, shard_lengths=(), bucket_mask=None
+    self,
+    hidden_states,
+    encoder_hidden_states,
+    timestep_proj,
+    rotary_emb,
+    packed_layout: _PackedVideoLayout | None = None,
+    bucket_mask=None,
 ):
     checkpointing = torch.is_grad_enabled() and self.gradient_checkpointing
     for block in self.blocks:
         forward = (
-            _wan_block_ckpt_wrapper(block, shard_lengths, bucket_mask)
-            if checkpointing or shard_lengths or bucket_mask is not None
+            _wan_block_ckpt_wrapper(block, packed_layout, bucket_mask)
+            if checkpointing or packed_layout is not None or bucket_mask is not None
             else block
         )
         if checkpointing:
@@ -645,14 +806,14 @@ def _run_wan_blocks(
 _OUTPUT_HEAD_CHUNK_TOKENS = 65536
 
 
-def _finish_wan_sample(self, hidden_states, temb, grid):
+def _finish_wan_sample(self, hidden_states, temb, grid, *, already_gathered: bool = False):
     parallel_state = get_parallel_state()
     batch_size = hidden_states.size(0)
     post_patch_num_frames, post_patch_height, post_patch_width = grid
     p_t, p_h, p_w = self.config.patch_size
     # SP: gather before output head – every rank holds the full sequence so
     # that the loss is identical across SP ranks.
-    if parallel_state.sp_enabled:
+    if parallel_state.sp_enabled and not already_gathered:
         hidden_states = gather_outputs(
             hidden_states,
             gather_dim=1,
@@ -771,18 +932,67 @@ def _forward_wan_bucket(self, samples):
 
 
 def _forward_wan_pack(self, samples):
-    prepared = [_prepare_wan_sample(self, *sample) for sample in samples]
+    if len(samples) == 1:
+        return [_WanTransformer3DModel.forward(self, *samples[0])]
+    parallel_state = get_parallel_state()
+    prepared = [_prepare_wan_sample(self, *sample, slice_sp=False) for sample in samples]
     hidden_states, contexts, time_projections, positions, tembs, grids = zip(*prepared)
     lengths = tuple(hidden.size(1) for hidden in hidden_states)
+    context_lengths = tuple(ctx.size(1) for ctx in contexts)
+    total_length = sum(lengths)
     time_projections = [
         time if time.ndim == 4 else time.unsqueeze(1).expand(-1, length, -1, -1)
         for time, length in zip(time_projections, lengths)
     ]
-    output = _run_wan_blocks(
-        self, torch.cat(hidden_states, dim=1), contexts, torch.cat(time_projections, dim=1), positions, lengths
+    hidden_cat = torch.cat(hidden_states, dim=1)
+    context_cat = torch.cat(contexts, dim=1)
+    tproj_cat = torch.cat(time_projections, dim=1)
+    cos_list, sin_list = zip(*positions)
+    rotary_cat = (torch.cat(cos_list, dim=1), torch.cat(sin_list, dim=1))
+
+    if parallel_state.sp_enabled:
+        hidden_cat = slice_input_tensor(hidden_cat, dim=1, group=parallel_state.sp_group)
+        tproj_cat = slice_input_tensor(tproj_cat, dim=1, group=parallel_state.sp_group)
+        local_length = hidden_cat.size(1)
+        rank_start = parallel_state.sp_rank * local_length
+        rank_end = min(total_length, rank_start + local_length)
+    else:
+        local_length = total_length
+        rank_start = 0
+        rank_end = total_length
+
+    device = hidden_cat.device
+    cu_bounds = list(accumulate(lengths, initial=0))
+    cu_seqlens = torch.tensor(cu_bounds, device=device, dtype=torch.int32)
+    local_q_lens = [
+        max(0, min(rank_end, cu_bounds[idx + 1]) - max(rank_start, cu_bounds[idx])) for idx in range(len(lengths))
+    ]
+    cu_local_q = torch.tensor(list(accumulate(local_q_lens, initial=0)), device=device, dtype=torch.int32)
+    cu_context_k = torch.tensor(list(accumulate(context_lengths, initial=0)), device=device, dtype=torch.int32)
+    packed_layout = _PackedVideoLayout(
+        lengths=lengths,
+        context_lengths=context_lengths,
+        total_length=total_length,
+        cu_seqlens=cu_seqlens,
+        max_seqlen=max(lengths),
+        cu_local_q=cu_local_q,
+        max_local_q=max(local_q_lens) if local_q_lens else 0,
+        valid_local_q=max(0, rank_end - rank_start),
+        cu_context_k=cu_context_k,
+        max_context_k=max(context_lengths),
     )
+
+    output = _run_wan_blocks(self, hidden_cat, context_cat, tproj_cat, rotary_cat, packed_layout=packed_layout)
+    if parallel_state.sp_enabled:
+        output = gather_outputs(
+            output,
+            gather_dim=1,
+            padding_dim=1,
+            unpad_dim_size=total_length,
+            group=parallel_state.sp_group,
+        )
     return [
-        _finish_wan_sample(self, shard, temb, grid)
+        _finish_wan_sample(self, shard, temb, grid, already_gathered=True)
         for shard, temb, grid in zip(output.split(lengths, dim=1), tembs, grids)
     ]
 
