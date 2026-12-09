@@ -25,7 +25,10 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 FIXED_MODES = ("baseline", "kvf")
 PACKING_MODES = ("anchor", "combined", "spfhp", "bfd", "bucketing")
-# The unqualified capacity/bucket modes already use random whole-pack placement.
+# Default fair comparison: Anchor/Combined use native Anchor pairing; capacity/bucket baselines use DP cost pairing.
+CORE_MIXED_MODES = ("anchor", "combined", "spfhp-cost", "bfd-cost", "bucketing-cost")
+CORE_FIXED_TARGET_MODES = ("baseline-cost",)
+# Exhaustive DP-pairing ablation modes (enabled via --full-pairing-ablation or standalone_modes).
 MIXED_MODES = (*PACKING_MODES, "anchor-random", "combined-random", *(f"{mode}-cost" for mode in PACKING_MODES))
 FIXED_TARGET_MODES = ("baseline", "baseline-cost")
 FIXED_TARGET_REGIMES = ("low_mem_wall", "mid_25pct", "mid_55pct", "high_max_seq")
@@ -99,10 +102,10 @@ def parse_args():
     parser.add_argument(
         "--steps",
         type=int,
-        default=20,
-        help="Measured steps in fixed-duration KVF experiments (default: 20). Mixed workloads time all selected videos.",
+        default=10,
+        help="Measured steps in fixed-duration KVF experiments (default: 10). Mixed workloads time all selected videos.",
     )
-    parser.add_argument("--warmup-steps", type=int, default=5, help="Untimed optimizer steps (default: 5).")
+    parser.add_argument("--warmup-steps", type=int, default=3, help="Untimed optimizer steps (default: 3).")
     parser.add_argument("--nodes", type=int, choices=(1, 2), default=2)
     parser.add_argument("--gpus-per-node", type=int, default=8)
     parser.add_argument("--node-rank", type=int, default=int(os.environ.get("NODE_RANK", 0)))
@@ -153,8 +156,8 @@ def parse_args():
     parser.add_argument(
         "--metadata-samples",
         type=int,
-        default=5000,
-        help="Maximum mixed metadata clips for each model (default: 5000).",
+        default=1200,
+        help="Maximum mixed metadata clips for each model (default: 1200).",
     )
     parser.add_argument(
         "--metadata-max-seconds",
@@ -194,8 +197,8 @@ def parse_args():
     parser.add_argument(
         "--kvf-ablation-steps",
         type=int,
-        default=10,
-        help="Measured steps per point during the Q-block ablation sweep (default: 10).",
+        default=5,
+        help="Measured steps per point during the Q-block ablation sweep (default: 5).",
     )
     parser.add_argument(
         "--kvf-seconds",
@@ -248,8 +251,8 @@ def parse_args():
     parser.add_argument(
         "--synthetic-samples",
         type=int,
-        default=500,
-        help="Number of rows per synthetic workload (default: 500).",
+        default=200,
+        help="Number of rows per synthetic workload (default: 200).",
     )
     parser.add_argument("--bucket-width", type=int, default=8, help="Temporal patch frames per compute-aware bucket.")
     parser.add_argument("--synthetic-latent-height", type=int, help="Override the 1080p-derived latent height.")
@@ -269,7 +272,12 @@ def parse_args():
     )
     bandwidth.add_argument("--skip-bandwidth", action="store_true", help="Run only the original benchmark matrix.")
     parser.add_argument(
-        "--bandwidth-repeats", type=int, default=3, help="Independent runs per accepted bandwidth point (default: 3)."
+        "--bandwidth-repeats", type=int, default=2, help="Independent runs per accepted bandwidth point (default: 2)."
+    )
+    parser.add_argument(
+        "--full-pairing-ablation",
+        action="store_true",
+        help="Run all random + cost DP-pairing variants across every mixed workload instead of the fair -cost baseline set.",
     )
     args = parser.parse_args()
     if args.qfirst_only:
@@ -286,6 +294,8 @@ def parse_args():
         args.kvf_seconds = []
     if args.bandwidth_only:
         args.skip_qfirst_ablation = True
+        if not args.datasets:
+            parser.error("--bandwidth-only requires --datasets for the metadata Combined vs Baseline sweep.")
     if args.bandwidth_repeats < 1:
         parser.error("--bandwidth-repeats must be positive.")
     if args.boundary_candidates < 1 or not (0.0 < args.boundary_tolerance < 0.5):
@@ -319,7 +329,8 @@ def parse_args():
     ):
         parser.error("--fixed-target-runtime must be finite and positive.")
     args.trace_ratios = list(dict.fromkeys(args.trace_ratios))
-    ratios = args.trace_ratios + (list(SHORT_SKEW_RATIOS) if args.short_skew_sweep else [])
+    skew_ratios = [r for r in SHORT_SKEW_RATIOS if r not in set(args.trace_ratios)] if args.short_skew_sweep else []
+    ratios = args.trace_ratios + skew_ratios
     if args.bucket_width < 1:
         parser.error("--bucket-width must be positive.")
     if args.synthetic_samples < 1 or any(args.synthetic_samples % sum(ratio) for ratio in ratios):
@@ -329,7 +340,9 @@ def parse_args():
         for kind, cp_size in EXTRA_KVF_CP.items()
         if args.nodes == 2 and not args.skip_extra_kvf_cp and cp_size // 2 <= args.gpus_per_node
     }
-    per_mix = len(MIXED_MODES) + len(FIXED_TARGET_MODES)
+    active_mixed = MIXED_MODES if args.full_pairing_ablation else CORE_MIXED_MODES
+    active_ft = FIXED_TARGET_MODES if args.full_pairing_ablation else CORE_FIXED_TARGET_MODES
+    per_mix = len(active_mixed) + len(active_ft)
     packing_runs = len(FIXED_MODES) + per_mix + len(ratios) * (1 + per_mix)
     fixed_runs = (1 + len(FIXED_MODES)) * len(args.kvf_seconds)
     ablation_runs = 2 * len(args.kvf_seconds) * (2 + len(args.kvf_block_candidates))
@@ -940,7 +953,7 @@ def select_kvf_query_blocks(args, models, ulysses_size, calibrations):
         return per_duration, per_model
 
     ablation_steps = min(args.kvf_ablation_steps, args.steps) if args.steps > 0 else args.kvf_ablation_steps
-    ablation_warmup = min(args.warmup_steps, 3)
+    ablation_warmup = min(args.warmup_steps, 2)
     ceiling_seconds = max([args.trace_max_seconds, math.ceil(args.metadata_max_seconds), *args.kvf_seconds])
 
     model_candidates = {}
@@ -1267,6 +1280,8 @@ def packing_configs(
         )
     else:
         targets = [("custom", args.fixed_target_runtime, None)]
+    fixed_target_modes = FIXED_TARGET_MODES if args.full_pairing_ablation else CORE_FIXED_TARGET_MODES
+    mixed_modes = MIXED_MODES if args.full_pairing_ablation else CORE_MIXED_MODES
     for label, target, target_ms in targets:
         config = write_config(
             args,
@@ -1280,7 +1295,7 @@ def packing_configs(
             calibration=calibration,
             kvf_query_blocks=kvf_query_blocks,
         )
-        yield config, FIXED_TARGET_MODES, ulysses_size, 2
+        yield config, fixed_target_modes, ulysses_size, 2
     config = write_config(
         args,
         model,
@@ -1292,7 +1307,7 @@ def packing_configs(
         kvf_query_blocks=kvf_query_blocks,
     )
     # Metadata also has a KVF-only comparison with fixed-size microbatches.
-    modes = (*FIXED_MODES, *MIXED_MODES) if metadata is not None else ("baseline", *MIXED_MODES)
+    modes = (*FIXED_MODES, *mixed_modes) if metadata is not None else ("baseline", *mixed_modes)
     yield config, modes, ulysses_size, 2
 
 
@@ -1341,7 +1356,8 @@ def main():
         raise ValueError("Provide both model paths and, for metadata workloads, --datasets.")
     if args.nodes == 2 and not args.master_addr and not args.dry_run:
         raise ValueError("Set --master-addr to the reachable address of node 0.")
-    args.out_dir = args.out_dir.resolve()
+    orig_out_dir = args.out_dir.resolve()
+    args.out_dir = orig_out_dir
     if args.bandwidth_only:
         args.out_dir = new_run_directory(args.out_dir) / "inputs"
     ulysses_size = args.gpus_per_node * args.nodes // 2
@@ -1360,9 +1376,33 @@ def main():
         )
         return
     metadata = None if args.trace_only else load_metadata_mix(args, models)
-    calibrations = profile_model_boundaries(args, models, ulysses_size)
-    kvf_by_duration, kvf_by_model = select_kvf_query_blocks(args, models, ulysses_size, calibrations)
-    run_qfirst_ablation(args, models, ulysses_size, kvf_by_duration, kvf_by_model)
+    if args.bandwidth_only:
+        calibrations = {}
+        kvf_by_model = {}
+        for m in models:
+            prev_cal = orig_out_dir / m.kind / "anchor_profile" / "anchor_profile.json"
+            if prev_cal.is_file():
+                cal_data = json.loads(prev_cal.read_text())
+                calibrations[m.kind] = (int(cal_data["long_boundary"]), list(cal_data["runtime_coefficients"]))
+            else:
+                calibrations[m.kind] = None
+            prev_kvf = orig_out_dir / m.kind / "kvf_block_ablation" / "ablation_summary.json"
+            if args.kvf_query_blocks is not None:
+                kvf_by_model[m.kind] = args.kvf_query_blocks
+            elif prev_kvf.is_file():
+                kvf_by_model[m.kind] = int(json.loads(prev_kvf.read_text())["model_winner"])
+            else:
+                kvf_by_model[m.kind] = 4
+        if any(calibrations[m.kind] is None for m in models):
+            fresh_cals = profile_model_boundaries(args, models, ulysses_size)
+            for m in models:
+                if calibrations[m.kind] is None:
+                    calibrations[m.kind] = fresh_cals[m.kind]
+        kvf_by_duration = {(m.kind, sec): kvf_by_model[m.kind] for m in models for sec in args.kvf_seconds}
+    else:
+        calibrations = profile_model_boundaries(args, models, ulysses_size)
+        kvf_by_duration, kvf_by_model = select_kvf_query_blocks(args, models, ulysses_size, calibrations)
+        run_qfirst_ablation(args, models, ulysses_size, kvf_by_duration, kvf_by_model)
     configs = []
     for model in models:
         calibration = calibrations[model.kind]
@@ -1379,6 +1419,8 @@ def main():
                     kvf_query_blocks=model_blocks,
                 )
             )
+        if args.bandwidth_only:
+            continue
         for seconds in args.kvf_seconds:
             fixed = write_config(
                 args,
@@ -1392,7 +1434,9 @@ def main():
             configs.append((fixed, ("baseline-sync", *FIXED_MODES), ulysses_size, 2))
         traces = [("synthetic_trace", args.trace_ratios)]
         if args.short_skew_sweep:
-            traces.append(("synthetic_short_skew", SHORT_SKEW_RATIOS))
+            dedup_skew = [r for r in SHORT_SKEW_RATIOS if r not in set(args.trace_ratios)]
+            if dedup_skew:
+                traces.append(("synthetic_short_skew", dedup_skew))
         for group, ratios in traces:
             for long, medium, short in ratios:
                 workload = f"{group}/L{long}_M{medium}_S{short}"
@@ -1408,50 +1452,49 @@ def main():
                     )
                 )
 
-    for model in models:
-        if model.kind not in args.extra_kvf_cp:
-            continue
-        cp_size = args.extra_kvf_cp[model.kind]
-        for seconds in args.kvf_seconds:
-            workload = f"synthetic_fixed_cp{cp_size}/{seconds}s"
-            fixed = write_config(
-                args,
-                model,
-                workload,
-                cp_size,
-                dp_replicas=1,
-                seconds=seconds,
-                calibration=calibrations[model.kind],
-                kvf_query_blocks=kvf_by_model[model.kind],
-            )
-            configs.append((fixed, ("baseline-sync", *FIXED_MODES), cp_size, 1))
-
-    if not args.bandwidth_only or args.dry_run:
-        configs = select_fixed_targets(args, configs)
     if not args.bandwidth_only:
-        launch_configs(args, configs, args.out_dir)
+        for model in models:
+            if model.kind not in args.extra_kvf_cp:
+                continue
+            cp_size = args.extra_kvf_cp[model.kind]
+            for seconds in args.kvf_seconds:
+                workload = f"synthetic_fixed_cp{cp_size}/{seconds}s"
+                fixed = write_config(
+                    args,
+                    model,
+                    workload,
+                    cp_size,
+                    dp_replicas=1,
+                    seconds=seconds,
+                    calibration=calibrations[model.kind],
+                    kvf_query_blocks=kvf_by_model[model.kind],
+                )
+                configs.append((fixed, ("baseline-sync", *FIXED_MODES), cp_size, 1))
+
+    run_configs = configs
+    if not args.bandwidth_only:
+        configs, run_configs = select_fixed_targets(args, configs)
+        launch_configs(args, run_configs, args.out_dir)
         if args.node_rank == 0 and not args.dry_run:
             plot_packing_results(args, configs)
     if not args.skip_bandwidth:
+        # Scope bandwidth sweep strictly to the flagship real-distribution main experiment:
+        # Anchor Batching + KVF ("combined") vs. No-packing reference ("baseline") on metadata.
         appendix = []
         for config, modes, cp, dp in configs:
             rel_parts = config.parent.relative_to(args.out_dir).parts
-            if len(rel_parts) >= 2 and rel_parts[1] == "synthetic_short_skew":
-                continue
-            modes = tuple(m for m in modes if not m.endswith(("-random", "-cost")))
-            if not modes:
-                continue
-            if config.parent.parent.name.startswith("synthetic_fixed") and "baseline-sync" not in modes:
-                modes = ("baseline-sync", *modes)
-            appendix.append((config, modes, cp, dp))
+            if len(rel_parts) == 2 and rel_parts[1] == "metadata":
+                bw_modes = tuple(m for m in ("baseline", "combined") if m in modes)
+                if bw_modes:
+                    appendix.append((config, bw_modes, cp, dp))
         if args.dry_run:
             runs = sum(len(modes) for _, modes, _, _ in appendix)
             print(
-                f"Bandwidth appendix: {runs} runs per accepted point × {args.bandwidth_repeats} repetitions; "
-                "InfiniBand user-space multi-rail (all/half/1) or single-rail CPU RDMA contention (ib_write_bw SW), "
-                "subject to calibration."
+                f"Bandwidth appendix (metadata Combined vs Baseline): {runs} runs per accepted point × "
+                f"{args.bandwidth_repeats} repetitions; InfiniBand user-space multi-rail (all/half/1) or "
+                "single-rail CPU RDMA contention (ib_write_bw SW), subject to calibration."
             )
-        else:
+        elif appendix:
             if fabrics is None:
                 fabrics = discover(
                     args.nodes,
@@ -1460,17 +1503,21 @@ def main():
                     master_addr=args.master_addr,
                     contention_gbps=args.ib_contention_gbps,
                 )
-            run_sweep(args, appendix, fabrics, launch_configs, select_fixed_targets if args.bandwidth_only else None)
+            run_sweep(args, appendix, fabrics, launch_configs, None)
 
 
 def select_fixed_targets(args, configs):
-    """Choose one native-bandwidth target per model/workload/placement for all subsequent comparisons."""
+    """Choose one native-bandwidth target per model/workload/placement and reuse the winning measurement."""
+    import shutil
+
+    tune_mode = "baseline" if args.full_pairing_ablation else "baseline-cost"
     groups = defaultdict(list)
     for case in configs:
         path, _, cp, dp = case
         if path.parent.parent.name == "fixed_target":
             groups[path.parents[2], cp, dp].append(case)
     excluded = set()
+    reused_winner_modes: dict[Path, str] = {}
     previews = {}
     tuning = args.out_dir / "fixed_target_tuning"
     for (workload, cp, dp), cases in groups.items():
@@ -1479,17 +1526,18 @@ def select_fixed_targets(args, configs):
             winner = cases[0][0]
         elif args.dry_run:
             print(
-                f"{workload.relative_to(args.out_dir)}: tune {len(cases)} fixed targets on the same full input "
-                "at native bandwidth; the measured winner will be replayed."
+                f"{workload.relative_to(args.out_dir)}: tune {len(cases)} fixed targets ({tune_mode}) on the same full "
+                "input at native bandwidth; the measured winner is reused directly without redundant re-run."
             )
             winner = cases[0][0]
             previews[winner] = workload / "fixed_target" / "selected-at-runtime" / winner.name
+            reused_winner_modes[previews[winner]] = tune_mode
         else:
-            tuning_cases = [(path, ("baseline",), cp, dp) for path, _, cp, dp in cases]
+            tuning_cases = [(path, (tune_mode,), cp, dp) for path, _, cp, dp in cases]
             launch_configs(args, tuning_cases, tuning, ("--", "--benchmark.tune_fixed_target", "true"))
             valid_case_indices = []
             for case_idx, (path, _, _, _) in enumerate(cases):
-                result_path = tuning / path.parent.relative_to(args.out_dir) / f"baseline.node{args.node_rank}.json"
+                result_path = tuning / path.parent.relative_to(args.out_dir) / f"{tune_mode}.node{args.node_rank}.json"
                 if not result_path.is_file():
                     print(
                         f"[OOM-GUARD] Skipping failed fixed-target tuning candidate {result_path}.",
@@ -1523,6 +1571,12 @@ def select_fixed_targets(args, configs):
                     raise ValueError(f"Fixed-target tuning did not cover the same videos for {workload}.")
                 best_cand = min(range(len(candidates)), key=lambda i: candidates[i]["seconds"])
                 winner = cases[valid_case_indices[best_cand]][0]
+                reused_winner_modes[winner] = tune_mode
+                if args.node_rank == 0:
+                    src_json = tuning / winner.parent.relative_to(args.out_dir) / f"{tune_mode}.node0.json"
+                    dst_json = winner.parent / f"{tune_mode}.json"
+                    dst_json.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src_json, dst_json)
         excluded.update(path for path, _, _, _ in cases if path != winner)
         if args.node_rank == 0 and not args.dry_run:
             fixed = json.loads(winner.read_text())["benchmark"]
@@ -1530,12 +1584,20 @@ def select_fixed_targets(args, configs):
                 cp=cp,
                 dp=dp,
                 budget=winner.parent.name,
+                tune_mode=tune_mode,
                 fixed_target_runtime=fixed["fixed_target_runtime"],
                 fixed_target_runtime_ms=fixed["fixed_target_runtime_ms"],
                 candidates=candidates,
             )
             (workload / "fixed_target_selection.json").write_text(json.dumps(selection, indent=2) + "\n")
-    return [(previews.get(path, path), modes, cp, dp) for path, modes, cp, dp in configs if path not in excluded]
+    selected_all = [(previews.get(path, path), modes, cp, dp) for path, modes, cp, dp in configs if path not in excluded]
+    selected_to_run = []
+    for path, modes, cp, dp in selected_all:
+        reused = reused_winner_modes.get(path)
+        rem_modes = tuple(m for m in modes if m != reused) if reused else modes
+        if rem_modes:
+            selected_to_run.append((path, rem_modes, cp, dp))
+    return selected_all, selected_to_run
 
 
 def plot_packing_results(args, configs):
@@ -1571,11 +1633,26 @@ def plot_packing_results(args, configs):
                 key = (path, base)
                 if pack_digests.setdefault(key, row["pack_digest"]) != row["pack_digest"]:
                     raise ValueError(f"DP pairing changed packs for {path.parent}/{base}.")
-            if not suffix:
-                comparisons[directory, "native"][label][workload.name] = row
-            pairing = row.get("dp_pairing")
-            if pairing in ("cost", "random"):
-                comparisons[directory, pairing][label][workload.name] = row
+            if not args.full_pairing_ablation:
+                comparisons[directory, "fair"][label][workload.name] = row
+            else:
+                if not suffix:
+                    comparisons[directory, "native"][label][workload.name] = row
+                pairing = row.get("dp_pairing")
+                if pairing in ("cost", "random"):
+                    comparisons[directory, pairing][label][workload.name] = row
+
+    # Share deduplicated short-skew ratios (e.g., L1_M0_S49) from synthetic_trace into synthetic_short_skew plots.
+    if args.short_skew_sweep:
+        skew_mix_names = {f"L{l}_M{m}_S{s}" for l, m, s in SHORT_SKEW_RATIOS}
+        for (directory, pairing), series in list(comparisons.items()):
+            if directory.name != "synthetic_trace":
+                continue
+            skew_dir = directory.parent / "synthetic_short_skew"
+            for label, mixtures in series.items():
+                for mix_name, row in mixtures.items():
+                    if mix_name in skew_mix_names:
+                        comparisons[skew_dir, pairing][label].setdefault(mix_name, row)
 
     for (directory, pairing), series in comparisons.items():
         if "anchor" not in series:
@@ -1586,7 +1663,10 @@ def plot_packing_results(args, configs):
         fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), layout="constrained")
         for label, mixtures in series.items():
             seconds, normalized, valid_mixes = [], [], []
-            for mix, row in mixtures.items():
+            ordered_items = (
+                sorted(mixtures.items(), key=lambda kv: int(kv[0].split("_S")[1])) if skew else list(mixtures.items())
+            )
+            for mix, row in ordered_items:
                 if mix not in anchors:
                     continue
                 anchor = anchors[mix]
@@ -1620,7 +1700,8 @@ def plot_packing_results(args, configs):
         if trace:
             axes[-1].legend(fontsize="small")
         fig.suptitle(f"{directory.relative_to(args.out_dir)} ({pairing} DP pairing)")
-        filename = "packing_comparison.png" if pairing == "native" else f"packing_comparison_{pairing}.png"
+        filename = "packing_comparison.png" if pairing in ("native", "fair") else f"packing_comparison_{pairing}.png"
+        directory.mkdir(parents=True, exist_ok=True)
         fig.savefig(directory / filename, dpi=160)
         plt.close(fig)
 
