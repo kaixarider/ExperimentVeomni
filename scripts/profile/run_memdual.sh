@@ -13,6 +13,7 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
   --gpus-per-node N    Default: 8. Two cross-node groups require an even count.
   --single-cross-node-group
                        Put all ranks on both nodes in one Ulysses group with DP 1.
+  --no-reorder-ranks   Keep default intra-node Ulysses groups (pure NVLink CP) instead of 4+4 cross-node IB groups.
   --master-port N      First rendezvous port. Default: 29500 (or MASTER_PORT).
   --modes LIST         Comma-separated modes. Default: reference modes and both DP placements for packing.
                        Use -random or -cost on packing modes for DP pairing; -sync selects sync attention.
@@ -51,6 +52,7 @@ cd -- "$script_dir/../.."
 nodes=2
 gpus=8
 single_cross_node_group=0
+no_reorder_ranks=0
 node_rank=${NODE_RANK:-0}
 master_addr=${MASTER_ADDR:-}
 master_port=${MASTER_PORT:-29500}
@@ -84,6 +86,7 @@ while (($#)); do
             shift 2
             ;;
         --single-cross-node-group) single_cross_node_group=1; shift ;;
+        --no-reorder-ranks) no_reorder_ranks=1; shift ;;
         --profile-boundary) profile_boundary=1; shift ;;
         --qfirst-ablation) qfirst_ablation=1; shift ;;
         --) shift; break ;;
@@ -171,7 +174,10 @@ if [[ -n $peer ]]; then
     # Bash-quote each argument for the SSH login shell.
     peer_topology=()
     if ((single_cross_node_group)); then
-        peer_topology=(--single-cross-node-group)
+        peer_topology+=(--single-cross-node-group)
+    fi
+    if ((no_reorder_ranks)); then
+        peer_topology+=(--no-reorder-ranks)
     fi
     peer_env=(env "PATH=$(dirname "$python_bin"):\$PATH")
     [[ -n ${LD_LIBRARY_PATH:-} ]] && peer_env+=("LD_LIBRARY_PATH=$LD_LIBRARY_PATH")
@@ -187,7 +193,7 @@ if [[ -n $peer ]]; then
 fi
 
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export MEMDUAL_REORDER_RANKS=$((nodes == 2 && !single_cross_node_group))
+export MEMDUAL_REORDER_RANKS=$((nodes == 2 && !single_cross_node_group && !no_reorder_ranks))
 export NVSHMEM_SYMMETRIC_SIZE="$nvshmem_symmetric_size"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 if [[ -n $calibrate_link ]]; then

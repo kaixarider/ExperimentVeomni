@@ -1150,21 +1150,38 @@ def run_qfirst_ablation(args, models, ulysses_size, kvf_by_duration, kvf_by_mode
         ulysses_size,
         seconds=durations[0],
         kvf_query_blocks=kvf_blocks[0],
-    )
-    anchor_cfg = anchor_cfg.resolve()
+    ).resolve()
+
+    nvlink_cfg = None
+    if args.nodes == 2:
+        nvlink_dir = args.out_dir / "qfirst_ablation_intranode_nvlink"
+        nvlink_dir.mkdir(parents=True, exist_ok=True)
+        nvlink_cfg = write_config(
+            args,
+            models[0],
+            "../qfirst_ablation_intranode_nvlink",
+            ulysses_size,
+            seconds=durations[0],
+            kvf_query_blocks=kvf_blocks[0],
+        ).resolve()
 
     if args.dry_run:
         print(
-            f"qfirst_ablation: benchmark operator-level Standard / Async / Q-First (RingKV, SaveAllKV, NVSHMEM) / "
-            f"KV-First (NCCL & NVSHMEM, P_blk={kvf_blocks}) on T2V & TI2V across {durations}s at CP={ulysses_size} "
-            f"-> {ablation_dir.relative_to(args.out_dir)}/qfirst_vs_kvfirst.{{json,csv,png}}"
+            f"qfirst_ablation (cross-node IB CP={ulysses_size}): benchmark operator-level Standard / Async / "
+            f"Q-First (RingKV, SaveAllKV, NVSHMEM) / KV-First (NCCL & NVSHMEM, P_blk={kvf_blocks}) on T2V & TI2V "
+            f"across {durations}s -> {ablation_dir.relative_to(args.out_dir)}/qfirst_vs_kvfirst.{{json,csv,png}}"
         )
+        if nvlink_cfg is not None:
+            print(
+                f"qfirst_ablation_intranode_nvlink (intra-node pure NVLink CP={ulysses_size}): benchmark same "
+                f"operator matrix on single-node NVLink -> "
+                f"{nvlink_cfg.parent.relative_to(args.out_dir)}/qfirst_vs_kvfirst.{{json,csv,png}}"
+            )
         return
 
     warmup_steps = max(3, min(args.warmup_steps, 5))
     timed_steps = max(5, min(args.steps if args.steps > 0 else 15, 15))
-    options = [
-        "--qfirst-ablation",
+    core_args = [
         "--",
         "--ulysses-size",
         str(ulysses_size),
@@ -1184,11 +1201,23 @@ def run_qfirst_ablation(args, models, ulysses_size, kvf_by_duration, kvf_by_mode
         str(timed_steps),
     ]
     if args.synthetic_latent_height is not None:
-        options.extend(("--latent-height", str(args.synthetic_latent_height)))
+        core_args.extend(("--latent-height", str(args.synthetic_latent_height)))
     if args.synthetic_latent_width is not None:
-        options.extend(("--latent-width", str(args.synthetic_latent_width)))
+        core_args.extend(("--latent-width", str(args.synthetic_latent_width)))
 
-    launch_configs(args, [(anchor_cfg, ("kvf",), ulysses_size, 2)], args.out_dir, tuple(options))
+    launch_configs(args, [(anchor_cfg, ("kvf",), ulysses_size, 2)], args.out_dir, ("--qfirst-ablation", *core_args))
+    if nvlink_cfg is not None:
+        base_port = args.master_port
+        args.master_port = base_port + 1
+        try:
+            launch_configs(
+                args,
+                [(nvlink_cfg, ("kvf",), ulysses_size, 2)],
+                args.out_dir,
+                ("--no-reorder-ranks", "--qfirst-ablation", *core_args),
+            )
+        finally:
+            args.master_port = base_port
 
 
 def compute_physical_fixed_targets(
@@ -1485,22 +1514,23 @@ def main():
         if args.node_rank == 0 and not args.dry_run:
             plot_packing_results(args, configs)
     if not args.skip_bandwidth:
-        # Scope bandwidth sweep to the flagship real-distribution main experiment on packed baselines:
-        # Packing + Async-Ulysses ("spfhp-cost" and "anchor") vs. Anchor Batching + KVF ("combined") on metadata.
+        # Scope bandwidth sweep to the flagship real-distribution main experiment on multimodal & Anchor packing:
+        # Compute-Aware Bucketing + Async-Ulysses ("bucketing-cost") and Anchor + Async-Ulysses ("anchor")
+        # vs. Anchor Batching + KVF ("combined") on metadata.
         appendix = []
         for config, modes, cp, dp in configs:
             rel_parts = config.parent.relative_to(args.out_dir).parts
             if len(rel_parts) == 2 and rel_parts[1] == "metadata":
-                preferred_bw = ("spfhp-cost", "anchor", "combined")
+                preferred_bw = ("bucketing-cost", "anchor", "combined")
                 bw_modes = tuple(m for m in preferred_bw if m in modes)
                 if bw_modes:
                     appendix.append((config, bw_modes, cp, dp))
         if args.dry_run:
             runs = sum(len(modes) for _, modes, _, _ in appendix)
             print(
-                f"Bandwidth appendix (metadata Packing+Async-Ulysses vs Anchor+KVF): {runs} runs per accepted point × "
-                f"{args.bandwidth_repeats} repetitions; InfiniBand user-space multi-rail (all/half/1) or "
-                "single-rail CPU RDMA contention (ib_write_bw SW), subject to calibration."
+                f"Bandwidth appendix (metadata Compute-Aware Bucketing+Async vs Anchor+Async vs Anchor+KVF): "
+                f"{runs} runs per accepted point × {args.bandwidth_repeats} repetitions; InfiniBand user-space "
+                "multi-rail (all/half/1) or single-rail CPU RDMA contention (ib_write_bw SW), subject to calibration."
             )
         elif appendix:
             if fabrics is None:
