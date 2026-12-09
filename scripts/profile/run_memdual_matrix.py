@@ -25,8 +25,8 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 FIXED_MODES = ("baseline", "kvf")
 PACKING_MODES = ("anchor", "combined", "spfhp", "bfd", "bucketing")
-# Default fair comparison: Anchor/Combined use native Anchor pairing; capacity/bucket baselines use DP cost pairing.
-CORE_MIXED_MODES = ("anchor", "combined", "spfhp-cost", "bfd-cost", "bucketing-cost")
+# Default fair comparison (§6.2): Anchor/Combined use native Anchor pairing; SPFHP/Bucketing baselines use DP cost pairing.
+CORE_MIXED_MODES = ("anchor", "combined", "spfhp-cost", "bucketing-cost")
 CORE_FIXED_TARGET_MODES = ("baseline-cost",)
 # Exhaustive DP-pairing ablation modes (enabled via --full-pairing-ablation or standalone_modes).
 MIXED_MODES = (*PACKING_MODES, "anchor-random", "combined-random", *(f"{mode}-cost" for mode in PACKING_MODES))
@@ -258,8 +258,8 @@ def parse_args():
     parser.add_argument(
         "--synthetic-samples",
         type=int,
-        default=200,
-        help="Number of rows per synthetic workload (default: 200).",
+        default=100,
+        help="Number of rows per synthetic workload (default: 100).",
     )
     parser.add_argument("--bucket-width", type=int, default=8, help="Temporal patch frames per compute-aware bucket.")
     parser.add_argument("--synthetic-latent-height", type=int, help="Override the 1080p-derived latent height.")
