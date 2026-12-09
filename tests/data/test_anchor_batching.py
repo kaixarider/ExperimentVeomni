@@ -15,8 +15,10 @@ from scripts.profile.memdual_packing import (
 from veomni.data.diffusion.anchor_batching import (
     AnchorBatchingConfig,
     AnchorStepSampler,
+    anchor_bounded_backfill_two_replicas,
     build_anchor_dataloader,
     plan_anchor_rounds,
+    refine_update_with_backfill,
 )
 
 
@@ -28,9 +30,21 @@ def test_anchor_rounds_keep_the_longest_sample_alone_and_balance_shorts():
     all_packs = [pack for row in rounds for pack in row]
     assert sorted(dropped + [idx for pack in all_packs for idx in pack]) == list(range(len(lengths)))
     assert all(pack and sum(lengths[i] + lengths[i] % 2 for i in pack) <= 14 for pack in all_packs)
-    short_rounds, dropped = plan_anchor_rounds([7, 6, 5, 4, 3, 2, 1, 1, 1], 3, 1, config)
-    assert short_rounds == [[[0, 5], [1, 4], [2, 3]], [[6], [7], [8]]]
+
+    short_lengths = [7, 6, 5, 4, 3, 2, 1, 1, 1]
+    no_backfill_cfg = AnchorBatchingConfig(
+        "unused", long_boundary=8, max_pack_tokens=14, window_size=6, enable_backfill=False
+    )
+    zigzag_rounds, dropped = plan_anchor_rounds(short_lengths, 3, 1, no_backfill_cfg)
+    assert zigzag_rounds == [[[0, 5], [1, 4], [2, 3]], [[6], [7], [8]]]
     assert not dropped
+
+    short_rounds, dropped = plan_anchor_rounds(short_lengths, 3, 1, config)
+    assert not dropped
+    assert sorted(i for row in short_rounds for pack in row for i in pack) == list(range(len(short_lengths)))
+    # Bounded backfill refines window 0 from [[7,2],[6,3],[5,4]] (max L^2 = 53) to [[7],[6,3],[5,4,2]] (max L^2 = 49).
+    win0_max_l2 = max(sum(short_lengths[i] ** 2 for i in pack) for pack in short_rounds[0])
+    assert win0_max_l2 == 49 < 53
 
 
 def test_capacity_baselines_distinguish_shortest_pack_from_tightest_fit():
@@ -517,3 +531,59 @@ def test_dp_scaling_feasible_replicas_and_calibrated_simulation():
     assert by_dp_strat[4, "SPFHP (-cost)"] > by_dp_strat[3, "SPFHP (-cost)"] > by_dp_strat[2, "SPFHP (-cost)"] >= 1.0
     assert by_dp_strat[32, "SPFHP (-cost)"] > by_dp_strat[4, "SPFHP (-cost)"]
     assert by_dp_strat[4, "Compute-Aware Bucketing"] > by_dp_strat[2, "Compute-Aware Bucketing"] > 1.0
+
+
+def test_anchor_bounded_backfill_algorithm_and_ga_sweeps():
+    # 1. Motivating [9, 8, 7, 6] example: backfill achieves [[9, 6], [8, 7]] (9^2 + 6^2 = 117 < 9^2 + 7^2 = 130).
+    lengths = [9, 8, 7, 6]
+    for boundary in (8, 9, 10):
+        for budget in (15, 16):
+            cfg = AnchorBatchingConfig("unused", long_boundary=boundary, max_pack_tokens=budget, window_size=16)
+            pair = anchor_bounded_backfill_two_replicas([0, 1, 2, 3], lengths, 1, cfg)
+            assert pair is not None
+            assert sorted(sorted(lengths[i] for i in p) for p in pair) == [[6, 9], [7, 8]]
+            rounds, tail = plan_anchor_rounds(lengths, 2, 1, cfg)
+            assert not tail and len(rounds) == 1
+            assert sorted(sorted(lengths[i] for i in p) for p in rounds[0]) == [[6, 9], [7, 8]]
+            assert max(sum(lengths[i] ** 2 for i in p) for p in rounds[0]) == 9**2 + 6**2 == 117
+
+    # 2. |A| = 2 bounded backfill with asymmetric background load u0 != u1 targeting delta_r.
+    bg_lens = [10, 6, 6, 3, 3]  # h=10 (100), R=[6,6,3,3] (V=90). With u0=0, u1=40 -> delta_0 = (40+90-100)/2 = 15.
+    # Moving A={3, 3} (w=18, M=10+6=16<=16) onto rep 0 gives max(0+118, 40+72) = 118 vs singleton max(100, 130) = 130!
+    bg_cfg = AnchorBatchingConfig("unused", long_boundary=10, max_pack_tokens=16, window_size=16)
+    bg_pair = anchor_bounded_backfill_two_replicas([0, 1, 2, 3, 4], bg_lens, 1, bg_cfg, u0=0.0, u1=40.0)
+    assert bg_pair is not None
+    assert sorted(bg_lens[i] for i in bg_pair[0]) == [3, 3, 10]
+    assert sorted(bg_lens[i] for i in bg_pair[1]) == [6, 6]
+
+    # 3. Exact 0-1 subset-sum fallback TwoPackCapacityWitness when |A| <= 2 and greedy have no feasible split:
+    # sum([8, 7, 5, 5, 3, 3, 3]) = 34 = 2 * 17; only {8, 3, 3, 3} (|A|=3, sum=17) vs {7, 5, 5} (sum=17) fits B=17.
+    wit_lens = [8, 7, 5, 5, 3, 3, 3]
+    wit_cfg = AnchorBatchingConfig("unused", long_boundary=8, max_pack_tokens=17, window_size=16)
+    wit_pair = anchor_bounded_backfill_two_replicas(list(range(len(wit_lens))), wit_lens, 1, wit_cfg)
+    assert wit_pair is not None
+    assert sorted(sorted(wit_lens[i] for i in p) for p in wit_pair) == [[3, 3, 3, 8], [5, 5, 7]]
+
+    # Genuinely infeasible 2-pack instance returns None.
+    infeas_lens = [6, 6, 6, 4]
+    infeas_cfg = AnchorBatchingConfig("unused", long_boundary=6, max_pack_tokens=11, window_size=16)
+    assert anchor_bounded_backfill_two_replicas([0, 1, 2, 3], infeas_lens, 1, infeas_cfg) is None
+
+    # 4. Multi-slot HSDP Gradient Accumulation update refinement via AnchorStepSampler & refine_update_with_backfill.
+    ga_lens = [10, 4, 9, 6, 5, 4]
+    ga_cfg = AnchorBatchingConfig("unused", long_boundary=9, max_pack_tokens=15, window_size=16)
+    seed_slots = [[[0], [1]], [[2], [3, 4, 5]]]
+    refined = refine_update_with_backfill(seed_slots, ga_lens, 1, ga_cfg)
+    rep_loads = [sum(ga_lens[i] ** 2 for g in range(2) for i in refined[g][r]) for r in range(2)]
+    assert max(rep_loads) == 141 < 177
+    assert sorted(i for slot in refined for p in slot for i in p) == list(range(len(ga_lens)))
+    assert all(p and sum(ga_lens[i] for i in p) <= 15 for slot in refined for p in slot)
+
+    # Verify AnchorStepSampler yields synchronized, disjoint, nonempty micro-steps across DP replicas under GA=2.
+    samplers = [
+        AnchorStepSampler(seed_slots, rank, 2, 2, False, 42, backfill_context=(ga_lens, 1, ga_cfg))
+        for rank in range(2)
+    ]
+    (step_r0,), (step_r1,) = list(samplers[0]), list(samplers[1])
+    assert {m for _, m, _ in step_r0} == {0, 1} == {m for _, m, _ in step_r1}
+    assert sorted([i for i, _, _ in step_r0] + [i for i, _, _ in step_r1]) == list(range(len(ga_lens)))

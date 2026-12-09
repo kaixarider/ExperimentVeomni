@@ -482,6 +482,10 @@ class DiTTrainer:
             rounds, dropped = self._plan_packed_rounds(self.anchor_lengths, parallel.dp_size, parallel.sp_size, config)
             if not rounds:
                 raise ValueError("Anchor Batching needs at least one sample per data-parallel replica.")
+            use_anchor_backfill = (
+                type(self)._plan_packed_rounds is DiTTrainer._plan_packed_rounds
+                or getattr(getattr(args, "benchmark", None), "mode", "anchor") in ("anchor", "combined")
+            )
             self.anchor_sampler = AnchorStepSampler(
                 rounds,
                 parallel.dp_rank,
@@ -490,6 +494,7 @@ class DiTTrainer:
                 args.data.dataloader.shuffle,
                 args.train.seed,
                 target_global_batch_videos=getattr(config, "target_global_batch_videos", 0),
+                backfill_context=(self.anchor_lengths, parallel.sp_size, config) if use_anchor_backfill else None,
             )
             args._train_steps = len(self.anchor_sampler)
             self.base.train_steps = args.train_steps

@@ -26,7 +26,7 @@ from scripts.profile.memdual_packing import (
 )
 from scripts.profile.run_memdual_matrix import REFERENCE_GPU
 from veomni.arguments import parse_args
-from veomni.data.diffusion.anchor_batching import plan_anchor_rounds
+from veomni.data.diffusion.anchor_batching import _refine_round_packs, plan_anchor_rounds
 from veomni.distributed.parallel_state import use_parallel_state
 from veomni.distributed.sequence_parallel.ulysses import observe_ulysses_waits
 from veomni.ops.kernels.attention.kvf import active_wan_flash_kernel_name, should_use_wan_fa3
@@ -433,13 +433,15 @@ class MemDualBenchmarkTrainer(DiTTrainer):
                 [[i] for i in range(start, start + dp_size)] for start in range(0, count - count % dp_size, dp_size)
             ]
             tail = list(range(count - count % dp_size, count))
+        is_anchor = bench.mode in ("anchor", "combined")
         if bench.measure_makespan and tail:
             packs = [pack for group in rounds for pack in group] + [[i] for i in tail]
             if align_packs(packs, dp_size):
                 raise RuntimeError("Could not complete the final DP round on the common workload.")
             rounds = [packs[i : i + dp_size] for i in range(0, len(packs), dp_size)]
+            if is_anchor:
+                rounds[-1] = _refine_round_packs(rounds[-1], selected, sp_size, config)
         # Capacity, bucket and fixed-target planners already shuffle their completed packs.
-        is_anchor = bench.mode in ("anchor", "combined")
         if bench.dp_pairing == "cost" or (bench.dp_pairing == "random" and is_anchor):
             rounds = pair_microbatches(
                 rounds,
