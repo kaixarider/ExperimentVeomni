@@ -14,6 +14,7 @@
 #   bash scripts/profile/run_node0_all.sh --dry-run
 #   bash scripts/profile/run_node0_all.sh --skip-bandwidth
 #   bash scripts/profile/run_node0_all.sh --bandwidth-only
+#   bash scripts/profile/run_node0_all.sh --dp-scaling-only
 #   bash scripts/profile/run_node0_all.sh --ib-contention-gbps 120 240
 set -euo pipefail
 
@@ -46,7 +47,7 @@ fail() {
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 

@@ -10,7 +10,8 @@ Usage: bash scripts/profile/run_memdual.sh CONFIG.yaml [launcher options] [-- be
   --peer USER@HOST     Start node 1 over passwordless SSH from node 0.
   --node-rank N        Node 0 or 1 when launching separately (or NODE_RANK).
   --nodes N            One or two nodes. Default: 2.
-  --gpus-per-node N    Default: 8. Two cross-node groups require an even count.
+  --gpus-per-node N    Default: 8. Must be divisible by --dp-replicas for cross-node groups.
+  --dp-replicas N      Number of DP replicas (default: 2 on two nodes, 1 with --single-cross-node-group).
   --single-cross-node-group
                        Put all ranks on both nodes in one Ulysses group with DP 1.
   --no-reorder-ranks   Keep default intra-node Ulysses groups (pure NVLink CP) instead of 4+4 cross-node IB groups.
@@ -52,6 +53,7 @@ cd -- "$script_dir/../.."
 
 nodes=2
 gpus=8
+dp_replicas_arg=
 single_cross_node_group=0
 no_reorder_ranks=0
 node_rank=${NODE_RANK:-0}
@@ -69,7 +71,7 @@ qfirst_ablation=0
 operator_breakdown=0
 while (($#)); do
     case "$1" in
-        --master-addr|--peer|--node-rank|--nodes|--gpus-per-node|--master-port|--modes|--out-dir|--ib-rails|--calibrate-link|--python|--nvshmem-symmetric-size)
+        --master-addr|--peer|--node-rank|--nodes|--gpus-per-node|--dp-replicas|--master-port|--modes|--out-dir|--ib-rails|--calibrate-link|--python|--nvshmem-symmetric-size)
             [[ $# -ge 2 && -n $2 ]] || fail "Missing value for $1."
             case "$1" in
                 --master-addr) master_addr=$2 ;;
@@ -79,6 +81,7 @@ while (($#)); do
                 --node-rank) node_rank=$2 ;;
                 --nodes) nodes=$2 ;;
                 --gpus-per-node) gpus=$2 ;;
+                --dp-replicas) dp_replicas_arg=$2 ;;
                 --master-port) master_port=$2 ;;
                 --modes) modes=$2 ;;
                 --nvshmem-symmetric-size) nvshmem_symmetric_size=$2 ;;
@@ -105,14 +108,23 @@ overrides=("$@")
 [[ $master_port =~ ^[1-9][0-9]{0,4}$ ]] || fail "Invalid rendezvous port."
 [[ -f $config ]] || fail "Missing training config: $config"
 [[ -n $python_bin && -x $python_bin ]] || fail "Activate the training environment or pass --python /path/to/python."
+[[ -z $dp_replicas_arg || $dp_replicas_arg =~ ^[1-9][0-9]*$ ]] || fail "Invalid --dp-replicas: $dp_replicas_arg"
 topology=()
 if ((nodes == 2)); then
     [[ -n $master_addr ]] || fail "Set --master-addr to the reachable address of node 0."
-    dp_replicas=2
     if ((single_cross_node_group)); then
+        [[ -z $dp_replicas_arg || $dp_replicas_arg -eq 1 ]] ||
+            fail "Cannot combine --single-cross-node-group with --dp-replicas != 1."
         dp_replicas=1
     else
-        ((gpus % 2 == 0)) || fail "Two cross-node Ulysses groups require an even GPU count per node."
+        dp_replicas=${dp_replicas_arg:-2}
+        if ((no_reorder_ranks)); then
+            (((nodes * gpus) % dp_replicas == 0)) ||
+                fail "Total GPUs ($((nodes * gpus))) must be divisible by --dp-replicas ($dp_replicas)."
+        else
+            ((gpus % dp_replicas == 0)) ||
+                fail "Cross-node Ulysses groups require --gpus-per-node ($gpus) divisible by --dp-replicas ($dp_replicas)."
+        fi
     fi
     topology=(--model.accelerator.ulysses_size "$((nodes * gpus / dp_replicas))" --model.accelerator.cp_size 1
               --model.accelerator.dp_replicate_size "$dp_replicas" --model.accelerator.dp_shard_size 1)
@@ -120,6 +132,16 @@ else
     [[ -z $peer ]] || fail "--peer requires two nodes."
     ((single_cross_node_group == 0)) || fail "--single-cross-node-group requires two nodes."
     master_addr=${master_addr:-127.0.0.1}
+    if [[ -n $dp_replicas_arg ]]; then
+        dp_replicas=$dp_replicas_arg
+        ((gpus % dp_replicas == 0)) ||
+            fail "Single-node --gpus-per-node ($gpus) must be divisible by --dp-replicas ($dp_replicas)."
+        topology=(--model.accelerator.ulysses_size "$((gpus / dp_replicas))" --model.accelerator.cp_size 1
+                  --model.accelerator.dp_replicate_size "$dp_replicas" --model.accelerator.dp_shard_size 1)
+    fi
+fi
+if [[ -n $dp_replicas_arg && " ${overrides[*]} " != *" --train.global_batch_size "* ]]; then
+    topology+=(--train.global_batch_size "$dp_replicas")
 fi
 if [[ -z $modes ]]; then
     if ((profile_boundary || qfirst_ablation || operator_breakdown)) || [[ -n $calibrate_link ]]; then
@@ -181,6 +203,9 @@ if [[ -n $peer ]]; then
     ((node_rank == 0)) || fail "Use --peer only on node 0."
     # Bash-quote each argument for the SSH login shell.
     peer_topology=()
+    if [[ -n $dp_replicas_arg ]]; then
+        peer_topology+=(--dp-replicas "$dp_replicas_arg")
+    fi
     if ((single_cross_node_group)); then
         peer_topology+=(--single-cross-node-group)
     fi
@@ -201,7 +226,8 @@ if [[ -n $peer ]]; then
 fi
 
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export MEMDUAL_REORDER_RANKS=$((nodes == 2 && !single_cross_node_group && !no_reorder_ranks))
+export MEMDUAL_DP_REPLICAS="${dp_replicas:-1}"
+export MEMDUAL_REORDER_RANKS=$((nodes == 2 && ${dp_replicas:-1} > 1 && !single_cross_node_group && !no_reorder_ranks))
 export NVSHMEM_SYMMETRIC_SIZE="$nvshmem_symmetric_size"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 if [[ -n $calibrate_link ]]; then
@@ -220,8 +246,8 @@ if ((profile_boundary)); then
         --master-port="$master_port" --rdzv-conf=timeout=90 \
         --no-python /bin/bash -c '
             if ((MEMDUAL_REORDER_RANKS)); then
-                half=$((LOCAL_WORLD_SIZE / 2))
-                export RANK=$(( (LOCAL_RANK / half) * LOCAL_WORLD_SIZE + GROUP_RANK * half + LOCAL_RANK % half ))
+                chunk=$((LOCAL_WORLD_SIZE / MEMDUAL_DP_REPLICAS))
+                export RANK=$(( (LOCAL_RANK / chunk) * (2 * chunk) + GROUP_RANK * chunk + LOCAL_RANK % chunk ))
             fi
             exec "$@"
         ' _ "$python_bin" "$script_dir/profile_anchor_boundary.py" "$config" \
@@ -240,8 +266,8 @@ if ((qfirst_ablation)); then
         --master-port="$master_port" --rdzv-conf=timeout=90 \
         --no-python /bin/bash -c '
             if ((MEMDUAL_REORDER_RANKS)); then
-                half=$((LOCAL_WORLD_SIZE / 2))
-                export RANK=$(( (LOCAL_RANK / half) * LOCAL_WORLD_SIZE + GROUP_RANK * half + LOCAL_RANK % half ))
+                chunk=$((LOCAL_WORLD_SIZE / MEMDUAL_DP_REPLICAS))
+                export RANK=$(( (LOCAL_RANK / chunk) * (2 * chunk) + GROUP_RANK * chunk + LOCAL_RANK % chunk ))
             fi
             exec "$@"
         ' _ "$python_bin" "$script_dir/benchmark_qfirst_ablation.py" \
@@ -263,8 +289,8 @@ if ((operator_breakdown)); then
         --master-port="$master_port" --rdzv-conf=timeout=90 \
         --no-python /bin/bash -c '
             if ((MEMDUAL_REORDER_RANKS)); then
-                half=$((LOCAL_WORLD_SIZE / 2))
-                export RANK=$(( (LOCAL_RANK / half) * LOCAL_WORLD_SIZE + GROUP_RANK * half + LOCAL_RANK % half ))
+                chunk=$((LOCAL_WORLD_SIZE / MEMDUAL_DP_REPLICAS))
+                export RANK=$(( (LOCAL_RANK / chunk) * (2 * chunk) + GROUP_RANK * chunk + LOCAL_RANK % chunk ))
             fi
             exec "$@"
         ' _ "$python_bin" "$script_dir/profile_operator_breakdown.py" \
@@ -301,8 +327,8 @@ for index in "${!cases[@]}"; do
         --master-port="$((master_port + index))" --rdzv-conf=timeout=90 \
         --no-python /bin/bash -c '
             if ((MEMDUAL_REORDER_RANKS)); then
-                half=$((LOCAL_WORLD_SIZE / 2))
-                export RANK=$(( (LOCAL_RANK / half) * LOCAL_WORLD_SIZE + GROUP_RANK * half + LOCAL_RANK % half ))
+                chunk=$((LOCAL_WORLD_SIZE / MEMDUAL_DP_REPLICAS))
+                export RANK=$(( (LOCAL_RANK / chunk) * (2 * chunk) + GROUP_RANK * chunk + LOCAL_RANK % chunk ))
             fi
             exec "$@"
         ' _ "$python_bin" scripts/profile/benchmark_memdual.py "$config" \

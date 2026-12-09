@@ -29,6 +29,9 @@ PACKING_MODES = ("anchor", "combined", "spfhp", "bfd", "bucketing")
 CORE_MIXED_MODES = ("anchor", "combined", "spfhp-cost", "bucketing-cost")
 ANCHOR_ATTRIBUTION_WORKLOADS = frozenset({"metadata", "synthetic_trace/L1_M3_S6", "synthetic_short_skew/L1_M0_S9"})
 DEFAULT_GA_GLOBAL_BATCH_VIDEOS = (32, 64)
+DEFAULT_DP_SCALING_REPLICAS = (2, 3, 4)
+DEFAULT_DP_SCALING_SIM_REPLICAS = (2, 3, 4, 8, 16, 32)
+DP_SCALING_TRACE_RATIOS = ((1, 3, 6), (1, 0, 9))
 CORE_FIXED_TARGET_MODES = ("baseline-cost",)
 # Exhaustive DP-pairing ablation modes (enabled via --full-pairing-ablation or standalone_modes).
 MIXED_MODES = (*PACKING_MODES, "anchor-random", "combined-random", *(f"{mode}-cost" for mode in PACKING_MODES))
@@ -312,15 +315,47 @@ def parse_args():
         action="store_true",
         help="Skip the equal-global-batch HSDP gradient-accumulation ablation on metadata.",
     )
+    parser.add_argument(
+        "--dp-scaling-replicas",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_DP_SCALING_REPLICAS),
+        metavar="DP",
+        help="Real-GPU DP replica counts for the TI2V-5B CP=4 Anchor Batching DP-scaling ablation (default: 2 3 4).",
+    )
+    parser.add_argument(
+        "--dp-scaling-cp",
+        type=int,
+        help="Override CP (Ulysses) size for the TI2V-5B DP-scaling ablation (default: max(2, main_cp // 2), i.e., CP=4 on 2x8 GPUs).",
+    )
+    dp_scale = parser.add_mutually_exclusive_group()
+    dp_scale.add_argument(
+        "--skip-dp-scaling",
+        action="store_true",
+        help="Skip the TI2V-5B CP=4 DP-scaling ablation.",
+    )
+    dp_scale.add_argument(
+        "--dp-scaling-only",
+        action="store_true",
+        help="Run only the TI2V-5B CP=4 DP-scaling ablation (+ hardware-calibrated DP=2..32 simulation).",
+    )
     args = parser.parse_args()
+    if args.dp_scaling_only:
+        if args.qfirst_only or args.operator_breakdown_only or args.trace_only or args.bandwidth_only:
+            parser.error(
+                "--dp-scaling-only cannot be combined with --qfirst-only, --operator-breakdown-only, --trace-only, or --bandwidth-only."
+            )
+        args.skip_bandwidth = True
     if args.qfirst_only:
         if args.trace_only or args.bandwidth_only or args.operator_breakdown_only:
             parser.error("--qfirst-only cannot be combined with --trace-only, --bandwidth-only, or --operator-breakdown-only.")
         args.skip_bandwidth = True
+        args.skip_dp_scaling = True
     if args.operator_breakdown_only:
         if args.trace_only or args.bandwidth_only:
             parser.error("--operator-breakdown-only cannot be combined with --trace-only or --bandwidth-only.")
         args.skip_bandwidth = True
+        args.skip_dp_scaling = True
     if args.trace_only:
         if args.bandwidth_only:
             parser.error("--trace-only and --bandwidth-only select different experiments.")
@@ -329,10 +364,12 @@ def parse_args():
         args.skip_qfirst_ablation = True
         args.skip_operator_breakdown = True
         args.skip_extra_kvf_cp = True
+        args.skip_dp_scaling = True
         args.kvf_seconds = []
     if args.bandwidth_only:
         args.skip_qfirst_ablation = True
         args.skip_operator_breakdown = True
+        args.skip_dp_scaling = True
         if not args.datasets:
             parser.error("--bandwidth-only requires --datasets for the metadata Combined vs Baseline sweep.")
     if args.bandwidth_repeats < 1:
@@ -340,6 +377,11 @@ def parse_args():
     if any(g < 1 for g in args.ga_global_batch_videos):
         parser.error("--ga-global-batch-videos values must be positive integers.")
     args.ga_global_batch_videos = sorted(set(args.ga_global_batch_videos))
+    if not args.dp_scaling_replicas or any(d < 2 for d in args.dp_scaling_replicas):
+        parser.error("--dp-scaling-replicas values must be integers >= 2.")
+    args.dp_scaling_replicas = sorted(set(args.dp_scaling_replicas))
+    if args.dp_scaling_cp is not None and args.dp_scaling_cp < 1:
+        parser.error("--dp-scaling-cp must be a positive integer.")
     if args.boundary_candidates < 1 or not (0.0 < args.boundary_tolerance < 0.5):
         parser.error("--boundary-candidates must be positive and --boundary-tolerance must lie in (0, 0.5).")
     if args.ib_contention_gbps is not None and any(rate <= 0 for rate in args.ib_contention_gbps):
@@ -351,7 +393,10 @@ def parse_args():
     args.kvf_block_candidates = sorted(set(args.kvf_block_candidates))
     if args.kvf_ablation_steps < 1:
         parser.error("--kvf-ablation-steps must be positive.")
-    if not args.bandwidth_only and not (
+    if args.dp_scaling_only:
+        if not args.ti2v_model:
+            parser.error("--dp-scaling-only requires --ti2v-model.")
+    elif not args.bandwidth_only and not (
         args.t2v_model
         and args.ti2v_model
         and (args.datasets or args.trace_only or args.qfirst_only or args.operator_breakdown_only)
@@ -377,7 +422,9 @@ def parse_args():
     ratios = args.trace_ratios + skew_ratios
     if args.bucket_width < 1:
         parser.error("--bucket-width must be positive.")
-    if args.synthetic_samples < 1 or any(args.synthetic_samples % sum(ratio) for ratio in ratios):
+    if args.synthetic_samples < 1 or (
+        not args.dp_scaling_only and any(args.synthetic_samples % sum(ratio) for ratio in ratios)
+    ):
         parser.error("--synthetic-samples must be a positive multiple of each reduced trace ratio total.")
     args.extra_kvf_cp = {
         kind: cp_size
@@ -388,10 +435,15 @@ def parse_args():
     active_ft = FIXED_TARGET_MODES if args.full_pairing_ablation else CORE_FIXED_TARGET_MODES
     per_mix = len(active_mixed) + len(active_ft) + 1
     ga_runs = 0 if args.skip_ga_ablation else 2 * len(args.ga_global_batch_videos) * 5
+    dp_scale_runs = 0 if args.skip_dp_scaling else (1 + 3 * (4 + 5 * len(args.dp_scaling_replicas)))
     packing_runs = len(FIXED_MODES) + per_mix + len(ratios) * (1 + per_mix)
     fixed_runs = (1 + len(FIXED_MODES)) * len(args.kvf_seconds)
     ablation_runs = 2 * len(args.kvf_seconds) * (2 + len(args.kvf_block_candidates))
-    runs = max(900 + ga_runs, ablation_runs, 6 + ga_runs + 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs)
+    runs = max(
+        1000 + ga_runs + dp_scale_runs,
+        ablation_runs,
+        6 + ga_runs + dp_scale_runs + 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs,
+    )
     if not 0 <= args.node_rank < args.nodes or not 1 <= args.master_port <= 65536 - runs:
         parser.error(f"Invalid node rank or base port for {runs} consecutive rendezvous ports.")
     if args.gpus_per_node % 2 or args.gpus_per_node < (4 if args.nodes == 1 else 2):
@@ -570,7 +622,7 @@ def min_video_frames(model):
     return (math.ceil(min_latent / pt) * pt - 1) * model.vae_temporal_factor + 1
 
 
-def synthetic_workload(args, model, *, seconds, trace_ratio, metadata_frames):
+def synthetic_workload(args, model, *, seconds, trace_ratio, metadata_frames, synthetic_samples_override=None):
     """Convert the paper's 25 FPS workloads to Wan latent geometry."""
     pt, ph, pw = model.patch_size
     spatial = model.vae_spatial_factor
@@ -580,11 +632,12 @@ def synthetic_workload(args, model, *, seconds, trace_ratio, metadata_frames):
         height = 1080 // (spatial * ph) * ph
     if width is None:
         width = 1920 // (spatial * pw) * pw
+    sample_total = args.synthetic_samples if synthetic_samples_override is None else int(synthetic_samples_override)
 
     if metadata_frames is not None:
         counts = Counter(metadata_frames)
     elif seconds is not None:
-        counts = {latent_frames(model, seconds * VIDEO_FPS): args.synthetic_samples}
+        counts = {latent_frames(model, seconds * VIDEO_FPS): sample_total}
     else:
         # Section 5.3.2 uses <5 s, 5–20 s, and >20 s. Table 2 starts at 2 s.
         bins = (
@@ -592,7 +645,7 @@ def synthetic_workload(args, model, *, seconds, trace_ratio, metadata_frames):
             (5 * VIDEO_FPS, 20 * VIDEO_FPS),
             (2 * VIDEO_FPS, 5 * VIDEO_FPS - 1),
         )
-        blocks = args.synthetic_samples // sum(trace_ratio)
+        blocks = sample_total // sum(trace_ratio)
         counts = Counter()
         for index, ((low, high), weight) in enumerate(zip(bins, trace_ratio)):
             rng = random.Random(DATA_SEED + index)
@@ -628,6 +681,7 @@ def write_config(
     kvf_query_blocks=None,
     warmup_override=None,
     steps_override=None,
+    synthetic_samples_override=None,
 ):
     directory = args.out_dir / model.kind / workload
     directory.mkdir(parents=True, exist_ok=True)
@@ -640,19 +694,24 @@ def write_config(
         manifest.write_text(json.dumps({"latent_frames": frames, **mix}) + "\n")
         metadata_path = str(manifest)
     synthetic, longest = synthetic_workload(
-        args, model, seconds=seconds, trace_ratio=trace_ratio, metadata_frames=frames
+        args,
+        model,
+        seconds=seconds,
+        trace_ratio=trace_ratio,
+        metadata_frames=frames,
+        synthetic_samples_override=synthetic_samples_override,
     )
     padded_longest = math.ceil(longest / ulysses_size) * ulysses_size
     reference_length = longest
     workload_group = Path(workload).parts[0]
-    if workload_group in ("synthetic_trace", "synthetic_short_skew"):
+    if trace_ratio is not None or workload_group in ("synthetic_trace", "synthetic_short_skew"):
         # Rare long samples can change the observed maximum. Fix the capacity and
         # long-sequence boundary across mixtures using the duration ceiling.
         pt, ph, pw = model.patch_size
         max_frames = latent_frames(model, args.trace_max_seconds * VIDEO_FPS)
         ceiling_length = (max_frames // pt) * (synthetic["latent_height"] // ph) * (synthetic["latent_width"] // pw)
         reference_length = max(longest, ceiling_length)
-    elif workload_group == "metadata":
+    elif metadata is not None or workload_group == "metadata":
         pt, ph, pw = model.patch_size
         max_frames = latent_frames(model, math.ceil(args.metadata_max_seconds) * VIDEO_FPS)
         ceiling_length = (max_frames // pt) * (synthetic["latent_height"] // ph) * (synthetic["latent_width"] // pw)
@@ -1368,6 +1427,7 @@ def compute_physical_fixed_targets(
     metadata=None,
     trace_ratio=None,
     calibration=None,
+    synthetic_samples_override=None,
 ) -> list[tuple[str, float, int]]:
     """Derive 4 physical Fixed-Target budgets covering Low (short memory-wall), Mid, and High (long singleton) regimes."""
     frames = None
@@ -1375,16 +1435,21 @@ def compute_physical_fixed_targets(
         raw_frames, _ = metadata
         frames = [latent_frames(model, count) for count in raw_frames]
     synthetic, longest = synthetic_workload(
-        args, model, seconds=None, trace_ratio=trace_ratio, metadata_frames=frames
+        args,
+        model,
+        seconds=None,
+        trace_ratio=trace_ratio,
+        metadata_frames=frames,
+        synthetic_samples_override=synthetic_samples_override,
     )
     pt, ph, pw = model.patch_size
     spatial_tokens = (synthetic["latent_height"] // ph) * (synthetic["latent_width"] // pw)
     reference_length = longest
     workload_group = Path(workload).parts[0]
-    if workload_group in ("synthetic_trace", "synthetic_short_skew"):
+    if trace_ratio is not None or workload_group in ("synthetic_trace", "synthetic_short_skew"):
         max_frames = latent_frames(model, args.trace_max_seconds * VIDEO_FPS)
         reference_length = max(longest, (max_frames // pt) * spatial_tokens)
-    elif workload_group == "metadata":
+    elif metadata is not None or workload_group == "metadata":
         max_frames = latent_frames(model, math.ceil(args.metadata_max_seconds) * VIDEO_FPS)
         reference_length = max(longest, (max_frames // pt) * spatial_tokens)
     budget = (
@@ -1529,7 +1594,7 @@ def main():
         )
         if not fabrics:
             return
-    if not (
+    if not args.dp_scaling_only and not (
         args.t2v_model
         and args.ti2v_model
         and (args.datasets or args.trace_only or args.qfirst_only or args.operator_breakdown_only)
@@ -1542,6 +1607,14 @@ def main():
     if args.bandwidth_only:
         args.out_dir = new_run_directory(args.out_dir) / "inputs"
     ulysses_size = args.gpus_per_node * args.nodes // 2
+    dp_scaling_cp = args.dp_scaling_cp if args.dp_scaling_cp is not None else max(2, ulysses_size // 2)
+    if args.dp_scaling_only:
+        ti2v_only = load_model("ti2v", args.ti2v_model, dp_scaling_cp)
+        models = [load_model("t2v", args.t2v_model, ulysses_size)] + [ti2v_only] if args.t2v_model else [ti2v_only]
+        dp_meta = load_metadata_mix(args, models) if args.datasets else None
+        default_blk = args.kvf_query_blocks if args.kvf_query_blocks is not None else 4
+        run_dp_scaling_ablation(args, ti2v_only, dp_meta, {"ti2v": default_blk}, ulysses_size)
+        return
     models = [
         load_model("t2v", args.t2v_model, ulysses_size, args.extra_kvf_cp.get("t2v")),
         load_model("ti2v", args.ti2v_model, ulysses_size, args.extra_kvf_cp.get("ti2v")),
@@ -1665,6 +1738,9 @@ def main():
             summarize_anchor_component_attribution(args, models, configs)
         if metadata is not None and not args.skip_ga_ablation:
             run_global_batch_ga_ablation(args, models, metadata, calibrations, kvf_by_model, ulysses_size, configs)
+        if not args.skip_dp_scaling:
+            ti2v_model = next(m for m in models if m.kind == "ti2v")
+            run_dp_scaling_ablation(args, ti2v_model, metadata, kvf_by_model, ulysses_size)
     if not args.skip_bandwidth:
         # Scope bandwidth sweep to the flagship real-distribution main experiment on multimodal & Anchor packing:
         # Compute-Aware Bucketing + Async-Ulysses ("bucketing-cost") and Anchor + Async-Ulysses ("anchor")
@@ -2252,6 +2328,703 @@ def _summarize_ga_global_batch(args, model: WanModel) -> None:
             pass
 
 
+def _feasible_dp_scaling_replicas(args, model: WanModel, cp_size: int) -> list[int]:
+    if model.num_attention_heads % cp_size != 0:
+        raise ValueError(
+            f"{model.kind.upper()} num_attention_heads ({model.num_attention_heads}) must be divisible by CP={cp_size}."
+        )
+    feasible = []
+    for dp in args.dp_scaling_replicas:
+        total_gpus = cp_size * dp
+        if total_gpus % args.nodes != 0:
+            continue
+        gpn = total_gpus // args.nodes
+        if gpn > args.gpus_per_node or gpn < 1:
+            continue
+        if args.nodes == 2 and gpn % dp != 0:
+            continue
+        feasible.append(dp)
+    return feasible
+
+
+def run_dp_scaling_ablation(args, model: WanModel, metadata, kvf_by_model: dict[str, int], main_ulysses_size: int) -> None:
+    """Run real-GPU Anchor Batching DP-scaling ablation on TI2V-5B (CP=4, DP in {2,3,4}) + calibrated DP=2..32 simulation."""
+    import shutil
+
+    cp_size = args.dp_scaling_cp if args.dp_scaling_cp is not None else max(2, main_ulysses_size // 2)
+    feasible_dps = _feasible_dp_scaling_replicas(args, model, cp_size)
+    skipped_dps = [d for d in args.dp_scaling_replicas if d not in feasible_dps]
+    if skipped_dps:
+        print(
+            f"{model.kind}/dp_scaling_ablation: skipping DP={skipped_dps} not fitting {args.nodes}x{args.gpus_per_node} GPUs "
+            f"at CP={cp_size}; running feasible real-GPU DP={feasible_dps}.",
+            flush=True,
+        )
+    if not feasible_dps:
+        print(f"[WARN] No feasible DP replicas at CP={cp_size} on {args.nodes}x{args.gpus_per_node} GPUs; skipping.", flush=True)
+        return
+
+    lcm_dp = math.lcm(*feasible_dps)
+    workloads: list[tuple[str, tuple | None, tuple[int, int, int] | None, int | None]] = []
+    if metadata is not None:
+        raw_frames, mix = metadata
+        aligned_n = (len(raw_frames) // lcm_dp) * lcm_dp
+        if aligned_n >= lcm_dp:
+            dp_meta = (raw_frames[:aligned_n], {**mix, "dp_scaling_aligned_samples": aligned_n})
+            workloads.append(("metadata", dp_meta, None, None))
+    for ratio in DP_SCALING_TRACE_RATIOS:
+        unit = math.lcm(sum(ratio), lcm_dp)
+        syn_n = max(unit, math.ceil(args.synthetic_samples / unit) * unit)
+        l, m, s = ratio
+        workloads.append((f"L{l}_M{m}_S{s}", None, ratio, syn_n))
+
+    ceiling_seconds = max(args.trace_max_seconds, math.ceil(args.metadata_max_seconds))
+    _, ceiling_tokens = synthetic_workload(args, model, seconds=ceiling_seconds, trace_ratio=None, metadata_frames=None)
+    if args.max_pack_tokens is not None:
+        ceiling_tokens = max(ceiling_tokens, args.max_pack_tokens)
+    feasible_blks = _feasible_kvf_blocks(args, model, ceiling_tokens, cp_size)
+    pref_blk = kvf_by_model.get(model.kind, 4)
+    cp_kvf_blocks = pref_blk if pref_blk in feasible_blks else min(feasible_blks, key=lambda b: abs(b - pref_blk))
+
+    dp_modes = ("bucketing-cost", "spfhp-cost", "anchor", "combined")
+    if args.dry_run:
+        w_desc = [f"{w_name} ({syn_n or len(w_meta[0])} clips)" for w_name, w_meta, _, syn_n in workloads]
+        print(
+            f"{model.kind}/dp_scaling_ablation (CP={cp_size}, real-GPU DP={feasible_dps} + calibrated sim DP={list(DEFAULT_DP_SCALING_SIM_REPLICAS)}): "
+            f"calibrate CP={cp_size} boundary & R(s), tune Fixed-Target (-cost) at DP={max(feasible_dps)}, and benchmark "
+            f"Fixed-Target-cost + {list(dp_modes)} across {w_desc} -> "
+            f"{model.kind}/dp_scaling_ablation/dp_scaling_summary.{{json,csv,png}}"
+        )
+        return
+
+    base_port = args.master_port
+    port_cursor = base_port + 900
+    try:
+        # 1. Calibrate hardware compute-saturation boundary L_bound and quadratic cost model R(s) at CP=cp_size.
+        cp_calibration = None
+        fit_ms_coeffs = None
+        if args.long_boundary is None and not args.skip_boundary_profile:
+            prof_dp = feasible_dps[0]
+            prof_cfg = write_config(
+                args,
+                model,
+                f"dp_scaling_ablation/anchor_profile_cp{cp_size}",
+                cp_size,
+                dp_replicas=prof_dp,
+                seconds=ceiling_seconds,
+            )
+            args.master_port = port_cursor
+            port_cursor += 2
+            launch_configs(
+                args,
+                [(prof_cfg, ("anchor",), cp_size, prof_dp)],
+                args.out_dir,
+                (
+                    "--profile-boundary",
+                    "--",
+                    "--profile.num_candidates",
+                    str(args.boundary_candidates),
+                    "--profile.tolerance",
+                    str(args.boundary_tolerance),
+                    "--profile.min_seconds",
+                    "2",
+                    "--profile.max_seconds",
+                    str(ceiling_seconds),
+                    "--profile.target_fps",
+                    str(VIDEO_FPS),
+                    "--profile.vae_temporal_factor",
+                    str(model.vae_temporal_factor),
+                    "--profile.warmup_steps",
+                    str(min(args.warmup_steps, 2)),
+                    "--profile.steps",
+                    str(min(max(args.steps, 1), 5)),
+                ),
+            )
+            prof_file = prof_cfg.parent / f"anchor_profile.node{args.node_rank}.json"
+            if prof_file.is_file():
+                p_metrics = json.loads(prof_file.read_text())
+                cp_calibration = (int(p_metrics["long_boundary"]), list(p_metrics["runtime_coefficients"]))
+                fit_ms_coeffs = list(p_metrics.get("fit_ms_coefficients") or p_metrics["runtime_coefficients"])
+            else:
+                print(
+                    f"[OOM-GUARD] {prof_file} not produced; falling back to analytical ceil(reference_length / 2) at CP={cp_size}.",
+                    flush=True,
+                )
+
+        # 2. Tune Fixed-Target (-cost) once per workload at max(feasible_dps) (reusing winner directly), then run all DP degrees.
+        tune_dp = max(feasible_dps)
+        tune_root = args.out_dir / "fixed_target_tuning"
+        selected_targets: dict[str, tuple[str, float | None, int | None]] = {}
+        for w_name, w_meta, w_ratio, syn_n in workloads:
+            if args.fixed_target_runtime is not None:
+                selected_targets[w_name] = ("custom", args.fixed_target_runtime, None)
+            else:
+                targets = compute_physical_fixed_targets(
+                    args,
+                    model,
+                    f"dp_scaling_ablation/{w_name}",
+                    cp_size,
+                    metadata=w_meta,
+                    trace_ratio=w_ratio,
+                    calibration=cp_calibration,
+                    synthetic_samples_override=syn_n,
+                )
+                t_cases = []
+                for t_lbl, t_val, t_ms in targets:
+                    t_cfg = write_config(
+                        args,
+                        model,
+                        f"dp_scaling_ablation/{w_name}/dp_{tune_dp}/fixed_target_candidates/{t_lbl}",
+                        cp_size,
+                        dp_replicas=tune_dp,
+                        metadata=w_meta,
+                        trace_ratio=w_ratio,
+                        fixed_target=t_val,
+                        fixed_target_ms=t_ms,
+                        calibration=cp_calibration,
+                        kvf_query_blocks=cp_kvf_blocks,
+                        synthetic_samples_override=syn_n,
+                    )
+                    t_cases.append((t_lbl, t_val, t_ms, t_cfg))
+                args.master_port = port_cursor
+                port_cursor += len(t_cases)
+                launch_configs(
+                    args,
+                    [(cfg, ("baseline-cost",), cp_size, tune_dp) for _, _, _, cfg in t_cases],
+                    tune_root,
+                    ("--", "--benchmark.tune_fixed_target", "true"),
+                )
+                best_entry = None
+                for t_lbl, t_val, t_ms, t_cfg in t_cases:
+                    res_p = tune_root / t_cfg.parent.relative_to(args.out_dir) / f"baseline-cost.node{args.node_rank}.json"
+                    if not res_p.is_file():
+                        continue
+                    t_metrics = json.loads(res_p.read_text())
+                    elapsed = t_metrics.get("makespan_seconds", float("inf"))
+                    if math.isfinite(elapsed) and elapsed > 0 and (best_entry is None or elapsed < best_entry[0]):
+                        best_entry = (elapsed, t_lbl, t_val, t_ms, res_p)
+                if best_entry is None:
+                    t_lbl, t_val, t_ms, _ = t_cases[0]
+                    selected_targets[w_name] = (t_lbl, t_val, t_ms)
+                else:
+                    _, t_lbl, t_val, t_ms, best_res_p = best_entry
+                    selected_targets[w_name] = (t_lbl, t_val, t_ms)
+                    if args.node_rank == 0:
+                        reused_dst = (
+                            args.out_dir
+                            / model.kind
+                            / "dp_scaling_ablation"
+                            / w_name
+                            / f"dp_{tune_dp}"
+                            / "fixed_target"
+                            / "baseline-cost.json"
+                        )
+                        reused_dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(best_res_p, reused_dst)
+
+            win_lbl, win_val, win_ms = selected_targets[w_name]
+            for dp in feasible_dps:
+                dp_base = f"dp_scaling_ablation/{w_name}/dp_{dp}"
+                dp_cases = []
+                ft_cfg = write_config(
+                    args,
+                    model,
+                    f"{dp_base}/fixed_target",
+                    cp_size,
+                    dp_replicas=dp,
+                    metadata=w_meta,
+                    trace_ratio=w_ratio,
+                    fixed_target=win_val,
+                    fixed_target_ms=win_ms,
+                    calibration=cp_calibration,
+                    kvf_query_blocks=cp_kvf_blocks,
+                    synthetic_samples_override=syn_n,
+                )
+                reused_ft = (
+                    dp == tune_dp
+                    and args.fixed_target_runtime is None
+                    and (ft_cfg.parent / "baseline-cost.json").is_file()
+                )
+                # Keep node 0 and node 1 strictly synchronized: only skip re-running tune_dp when
+                # tune_fixed_target succeeded on this node as well.
+                tune_ok_here = (
+                    dp == tune_dp
+                    and args.fixed_target_runtime is None
+                    and (
+                        tune_root
+                        / model.kind
+                        / "dp_scaling_ablation"
+                        / w_name
+                        / f"dp_{tune_dp}"
+                        / "fixed_target_candidates"
+                        / win_lbl
+                        / f"baseline-cost.node{args.node_rank}.json"
+                    ).is_file()
+                )
+                if not (reused_ft or tune_ok_here):
+                    dp_cases.append((ft_cfg, ("baseline-cost",), cp_size, dp))
+                main_cfg = write_config(
+                    args,
+                    model,
+                    dp_base,
+                    cp_size,
+                    dp_replicas=dp,
+                    metadata=w_meta,
+                    trace_ratio=w_ratio,
+                    calibration=cp_calibration,
+                    kvf_query_blocks=cp_kvf_blocks,
+                    synthetic_samples_override=syn_n,
+                )
+                dp_cases.append((main_cfg, dp_modes, cp_size, dp))
+                args.master_port = port_cursor
+                port_cursor += sum(len(m) for _, m, _, _ in dp_cases)
+                launch_configs(args, dp_cases, args.out_dir)
+
+        if args.node_rank == 0:
+            _summarize_dp_scaling_ablation(
+                args,
+                model,
+                cp_size,
+                feasible_dps,
+                workloads,
+                selected_targets,
+                cp_calibration,
+                fit_ms_coeffs,
+            )
+    finally:
+        args.master_port = base_port
+
+
+def _simulate_dp_scaling_curve(
+    args,
+    model: WanModel,
+    cp_size: int,
+    base_lengths: list[int],
+    spatial_grid: tuple[int, int],
+    boundary: int,
+    budget: int,
+    norm_coeffs: list[float],
+    cost_ms_coeffs: list[float],
+    fixed_target_val: float | None,
+    sim_dps: tuple[int, ...],
+    real_dps: set[int],
+) -> list[dict]:
+    """Simulate DP scaling across DP=2..32 with the exact runtime planners and CP=4 hardware-calibrated R(s)."""
+    from scripts.profile.benchmark_memdual import _fixed_target_rounds
+    from scripts.profile.memdual_packing import (
+        align_packs,
+        bucket_rounds,
+        capacity_rounds,
+        dense_pack_cost,
+        packing_plan_stats,
+        pair_microbatches,
+        varlen_pack_cost,
+    )
+    from veomni.data.diffusion.anchor_batching import AnchorBatchingConfig, plan_anchor_rounds
+
+    sim_rows = []
+    base_n = len(base_lengths)
+    if base_n < 2:
+        return sim_rows
+
+    for dp in sim_dps:
+        if dp in real_dps and base_n >= dp and base_n % dp == 0:
+            windows = [list(base_lengths)]
+        else:
+            # Evaluate 8 streaming dataloader windows of W <= 256 samples (DP-aligned) so all
+            # strategies share the exact same bounded online lookahead buffer W=256 as DP scales to 8..32.
+            win = max(dp, (256 // dp) * dp)
+            rng = random.Random(DATA_SEED + dp)
+            windows = []
+            pool_reps = math.ceil(win / base_n) + 1
+            for _ in range(8):
+                blk = list(base_lengths) * pool_reps
+                rng.shuffle(blk)
+                windows.append(blk[:win])
+
+        strat_totals: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0, 0])
+        for w_idx, lengths in enumerate(windows):
+            geometries = [spatial_grid] * len(lengths)
+            w_seed = DATA_SEED if len(windows) == 1 else (DATA_SEED + w_idx)
+            cfg = AnchorBatchingConfig(
+                lengths_path="",
+                long_boundary=boundary,
+                max_pack_tokens=budget,
+                window_size=256,
+                runtime_coefficients=list(norm_coeffs),
+            )
+
+            plans: list[tuple[str, list[list[list[int]]], bool]] = []
+            if fixed_target_val is not None and fixed_target_val > 0:
+                ft_r, ft_tail = _fixed_target_rounds(lengths, cfg, fixed_target_val, dp, cp_size, seed=w_seed)
+                if ft_tail:
+                    pks = [p for g in ft_r for p in g] + [[i] for i in ft_tail]
+                    align_packs(pks, dp)
+                    ft_r = [pks[i : i + dp] for i in range(0, len(pks), dp)]
+                ft_r = pair_microbatches(ft_r, lengths, dp, norm_coeffs, "cost", w_seed, dense=False)
+                plans.append(("Fixed-Target (-cost)", ft_r, False))
+
+            bkt_r, bkt_tail, _ = bucket_rounds(lengths, geometries, args.bucket_width, cfg, dp, cp_size, w_seed)
+            if bkt_tail:
+                pks = [p for g in bkt_r for p in g] + [[i] for i in bkt_tail]
+                align_packs(pks, dp)
+                bkt_r = [pks[i : i + dp] for i in range(0, len(pks), dp)]
+            bkt_r = pair_microbatches(bkt_r, lengths, dp, norm_coeffs, "cost", w_seed, dense=True)
+            plans.append(("Compute-Aware Bucketing", bkt_r, True))
+
+            sp_r, sp_tail = capacity_rounds(lengths, budget, dp, cp_size, w_seed, "spfhp")
+            if sp_tail:
+                pks = [p for g in sp_r for p in g] + [[i] for i in sp_tail]
+                align_packs(pks, dp)
+                sp_r = [pks[i : i + dp] for i in range(0, len(pks), dp)]
+            sp_r = pair_microbatches(sp_r, lengths, dp, norm_coeffs, "cost", w_seed, dense=False)
+            plans.append(("SPFHP (-cost)", sp_r, False))
+
+            anc_r, anc_tail = plan_anchor_rounds(lengths, dp, cp_size, cfg)
+            if anc_tail:
+                pks = [p for g in anc_r for p in g] + [[i] for i in anc_tail]
+                align_packs(pks, dp)
+                anc_r = [pks[i : i + dp] for i in range(0, len(pks), dp)]
+            plans.append(("Anchor Batching", anc_r, False))
+
+            for strat_lbl, rounds, is_dense in plans:
+                cost_fn = dense_pack_cost if is_dense else varlen_pack_cost
+                w_total_ms = sum(
+                    max(cost_fn([lengths[i] for i in pack], cost_ms_coeffs) for pack in group) for group in rounds
+                )
+                w_sum_pack_ms = sum(
+                    cost_fn([lengths[i] for i in pack], cost_ms_coeffs) for group in rounds for pack in group
+                )
+                stats = packing_plan_stats(rounds, lengths, cp_size, budget, norm_coeffs, dense=is_dense)
+                acc = strat_totals[strat_lbl]
+                acc[0] += w_total_ms
+                acc[1] += w_sum_pack_ms
+                acc[2] += stats["mean_dp_max_over_mean_sum_l2"] * len(rounds)
+                acc[3] += stats["plan_over_oracle_lb_ratio"] * len(rounds)
+                acc[4] += len(rounds)
+                acc[5] += len(lengths)
+
+        dp_entries = {}
+        for strat_lbl, (tot_ms, sum_pk_ms, imb_w, ora_w, n_rds, n_vids) in strat_totals.items():
+            bubble_pct = 100.0 * max(0.0, dp * tot_ms - sum_pk_ms) / max(1e-9, dp * tot_ms)
+            proj_cohort_s = (tot_ms / 1000.0) * (base_n / max(1, n_vids))
+            dp_entries[strat_lbl] = (
+                proj_cohort_s,
+                bubble_pct,
+                imb_w / max(1, n_rds),
+                ora_w / max(1, n_rds),
+                n_rds,
+                n_vids,
+            )
+
+        anc_proj_s = dp_entries["Anchor Batching"][0]
+        for strat_lbl, (proj_s, bubble_pct, mean_imb, mean_ora, n_rounds, n_vids) in dp_entries.items():
+            sim_rows.append(
+                {
+                    "model": model.kind,
+                    "cp": cp_size,
+                    "dp": dp,
+                    "total_gpus": cp_size * dp,
+                    "strategy": strat_lbl,
+                    "simulated_videos": n_vids,
+                    "base_cohort_videos": base_n,
+                    "rounds": n_rounds,
+                    "simulated_cohort_makespan_s": round(proj_s, 4),
+                    "simulated_replica_gpu_s": round(dp * proj_s, 4),
+                    "simulated_dp_straggler_bubble_pct": round(bubble_pct, 2),
+                    "simulated_anchor_speedup_x": round(proj_s / max(1e-9, anc_proj_s), 4),
+                    "mean_dp_max_over_mean_sum_l2": round(mean_imb, 4),
+                    "plan_over_oracle_lb_ratio": round(mean_ora, 4),
+                }
+            )
+    return sim_rows
+
+
+def _summarize_dp_scaling_ablation(
+    args,
+    model: WanModel,
+    cp_size: int,
+    feasible_dps: list[int],
+    workloads: list,
+    selected_targets: dict,
+    cp_calibration: tuple[int, list[float]] | None,
+    fit_ms_coeffs: list[float] | None,
+) -> None:
+    from scripts.profile.benchmark_memdual import SyntheticDataConfig, _synthetic_frames
+
+    root = args.out_dir / model.kind / "dp_scaling_ablation"
+    root.mkdir(parents=True, exist_ok=True)
+    real_rows = []
+    all_sim_rows = []
+    fidelity_rows = []
+
+    sep = "=" * 128
+    dash = "-" * 128
+    print(f"\n{sep}")
+    print(
+        f"[ANCHOR BATCHING DP-SCALING ABLATION REPORT] model={model.kind} | CP={cp_size} | "
+        f"Real-GPU DP={feasible_dps} + Hardware-Calibrated Simulation DP={list(DEFAULT_DP_SCALING_SIM_REPLICAS)}"
+    )
+    print(sep)
+
+    for w_name, w_meta, w_ratio, syn_n in workloads:
+        # Reconstruct exact token lengths and geometry from the written DP config so simulator matches 100%.
+        ref_dp = feasible_dps[0]
+        ref_cfg_path = root / w_name / f"dp_{ref_dp}" / f"matrix.node{args.node_rank}.yaml"
+        base_lengths: list[int] = []
+        spatial_grid = (1, 1)
+        boundary = 1
+        budget = 1
+        norm_coeffs = [1.0, 0.0, 0.0]
+        if ref_cfg_path.is_file():
+            cfg_obj = json.loads(ref_cfg_path.read_text())
+            ab_cfg = cfg_obj["data"]["anchor_batching"]
+            boundary = int(ab_cfg["long_boundary"])
+            budget = int(ab_cfg["max_pack_tokens"])
+            norm_coeffs = list(ab_cfg["runtime_coefficients"])
+            bench_cfg = cfg_obj["benchmark"]
+            syn_dict = bench_cfg["synthetic"]
+            pt, ph, pw = model.patch_size
+            sh = int(syn_dict["latent_height"]) // ph
+            sw = int(syn_dict["latent_width"]) // pw
+            spatial_grid = (sh, sw)
+            if bench_cfg["data_source"] == "metadata" and bench_cfg.get("metadata_path"):
+                m_frames = json.loads(Path(bench_cfg["metadata_path"]).read_text())["latent_frames"]
+                base_lengths = [(int(f) // pt) * sh * sw for f in m_frames]
+            else:
+                syn_dc = SyntheticDataConfig(
+                    frame_counts=list(syn_dict["frame_counts"]),
+                    latent_height=int(syn_dict["latent_height"]),
+                    latent_width=int(syn_dict["latent_width"]),
+                    context_tokens=int(syn_dict["context_tokens"]),
+                )
+                s_frames = _synthetic_frames(syn_dc, DATA_SEED)
+                base_lengths = [(int(f) // pt) * sh * sw for f in s_frames]
+
+        if cp_calibration is not None:
+            boundary, norm_coeffs = cp_calibration
+        ms_coeffs = fit_ms_coeffs if fit_ms_coeffs is not None else norm_coeffs
+        _, ft_val, _ = selected_targets.get(w_name, ("default", None, None))
+
+        sim_w_rows = _simulate_dp_scaling_curve(
+            args,
+            model,
+            cp_size,
+            base_lengths,
+            spatial_grid,
+            boundary,
+            budget,
+            norm_coeffs,
+            ms_coeffs,
+            ft_val,
+            DEFAULT_DP_SCALING_SIM_REPLICAS,
+            set(feasible_dps),
+        )
+        for sr in sim_w_rows:
+            sr["workload"] = w_name
+        all_sim_rows.extend(sim_w_rows)
+        sim_lookup = {(r["dp"], r["strategy"]): r for r in sim_w_rows}
+
+        print(f"  Workload: {w_name} ({len(base_lengths)} common videos across all real-GPU DP={feasible_dps})")
+        print(f"  {dash[2:]}")
+        print(
+            f"  {'DP (GPUs)':<11s} | {'Strategy':<25s} | {'Makespan(s)':>11s} | {'Vids/s':>8s} | "
+            f"{'DP*Time(s)':>10s} | {'Anchor Spdup':>12s} | {'Sim Spdup':>9s} | {'Sim Err':>8s}"
+        )
+        print(f"  {dash[2:]}")
+        for dp in feasible_dps:
+            dp_dir = root / w_name / f"dp_{dp}"
+            entries: dict[str, dict] = {}
+            ft_file = dp_dir / "fixed_target" / "baseline-cost.json"
+            if ft_file.is_file():
+                entries["Fixed-Target (-cost)"] = json.loads(ft_file.read_text())
+            for fname, lbl in (
+                ("bucketing-cost.json", "Compute-Aware Bucketing"),
+                ("spfhp-cost.json", "SPFHP (-cost)"),
+                ("anchor.json", "Anchor Batching"),
+                ("combined.json", "Combined (Anchor+KVF)"),
+            ):
+                fp = dp_dir / fname
+                if fp.is_file():
+                    entries[lbl] = json.loads(fp.read_text())
+            if not entries:
+                continue
+            anc_s = entries.get("Anchor Batching", {}).get("makespan_seconds")
+            comb_s = entries.get("Combined (Anchor+KVF)", {}).get("makespan_seconds")
+            for strat_lbl, data in entries.items():
+                ms_s = data["makespan_seconds"]
+                vps = data["samples_per_second"]
+                rep_s = dp * ms_s
+                anc_sp = (ms_s / anc_s) if (anc_s and anc_s > 0) else 1.0
+                comb_sp = (ms_s / comb_s) if (comb_s and comb_s > 0) else 1.0
+                p_stats = data.get("packing_plan") or {}
+                sim_match = sim_lookup.get((dp, strat_lbl))
+                sim_sp = sim_match["simulated_anchor_speedup_x"] if sim_match else None
+                sim_err_pct = (
+                    round(100.0 * (sim_sp - anc_sp) / anc_sp, 2)
+                    if (sim_sp is not None and anc_sp > 0 and strat_lbl != "Combined (Anchor+KVF)")
+                    else None
+                )
+                if sim_err_pct is not None and strat_lbl != "Anchor Batching":
+                    fidelity_rows.append(
+                        {
+                            "workload": w_name,
+                            "dp": dp,
+                            "strategy": strat_lbl,
+                            "real_gpu_anchor_speedup_x": round(anc_sp, 4),
+                            "simulated_anchor_speedup_x": round(sim_sp, 4),
+                            "relative_error_pct": sim_err_pct,
+                        }
+                    )
+                print(
+                    f"  {f'DP={dp} ({cp_size*dp:2d}G)':<11s} | {strat_lbl:<25s} | {ms_s:11.2f} | {vps:8.2f} | "
+                    f"{rep_s:10.2f} | {anc_sp:11.3f}x | "
+                    f"{(f'{sim_sp:.3f}x' if sim_sp is not None else 'n/a'):>9s} | "
+                    f"{(f'{sim_err_pct:+.2f}%' if sim_err_pct is not None else 'n/a'):>8s}"
+                )
+                real_rows.append(
+                    {
+                        "model": model.kind,
+                        "workload": w_name,
+                        "cp": cp_size,
+                        "dp": dp,
+                        "total_gpus": cp_size * dp,
+                        "strategy": strat_lbl,
+                        "samples": data["samples"],
+                        "makespan_seconds": round(ms_s, 4),
+                        "samples_per_second": round(vps, 4),
+                        "replica_gpu_seconds": round(rep_s, 4),
+                        "anchor_speedup_over_strategy_x": round(anc_sp, 4),
+                        "combined_speedup_over_strategy_x": round(comb_sp, 4),
+                        "simulated_anchor_speedup_x": sim_sp,
+                        "sim_vs_real_speedup_error_pct": sim_err_pct,
+                        "mean_dp_max_over_mean_sum_l2": round(p_stats.get("mean_dp_max_over_mean_sum_l2", 1.0), 4),
+                        "plan_over_oracle_lb_ratio": round(p_stats.get("plan_over_oracle_lb_ratio", 1.0), 4),
+                    }
+                )
+            print(f"  {dash[2:]}")
+
+        # Print extrapolated DP=8, 16, 32 summary for this workload
+        extrap_dps = [d for d in DEFAULT_DP_SCALING_SIM_REPLICAS if d not in set(feasible_dps)]
+        if extrap_dps and sim_w_rows:
+            print(f"  Hardware-Calibrated Cost-Model Extrapolation ({w_name}, CP={cp_size}, DP={extrap_dps}):")
+            for dp in extrap_dps:
+                parts = [
+                    f"{r['strategy']}: {r['simulated_anchor_speedup_x']:.3f}x (bubble {r['simulated_dp_straggler_bubble_pct']:.1f}%)"
+                    for r in sim_w_rows
+                    if r["dp"] == dp and r["strategy"] != "Anchor Batching"
+                ]
+                anc_b = next(
+                    (r["simulated_dp_straggler_bubble_pct"] for r in sim_w_rows if r["dp"] == dp and r["strategy"] == "Anchor Batching"),
+                    0.0,
+                )
+                print(f"    DP={dp:<2d} ({cp_size*dp:3d} GPUs) | Anchor bubble={anc_b:.1f}% | Anchor speedup vs -> " + " ; ".join(parts))
+            print(f"  {dash[2:]}")
+    mean_abs_err = (
+        round(sum(abs(r["relative_error_pct"]) for r in fidelity_rows) / len(fidelity_rows), 2)
+        if fidelity_rows
+        else None
+    )
+    if mean_abs_err is not None:
+        print(f"  [SIMULATOR FIDELITY] Mean absolute Anchor-speedup error across real-GPU DP={feasible_dps}: {mean_abs_err:.2f}%")
+    print(f"{sep}\n", flush=True)
+
+    summary_payload = {
+        "model": model.kind,
+        "cp": cp_size,
+        "real_gpu_dps": feasible_dps,
+        "simulated_dps": list(DEFAULT_DP_SCALING_SIM_REPLICAS),
+        "long_boundary": cp_calibration[0] if cp_calibration else None,
+        "runtime_coefficients": cp_calibration[1] if cp_calibration else None,
+        "fit_ms_coefficients": fit_ms_coeffs,
+        "simulator_mean_abs_speedup_error_pct": mean_abs_err,
+        "simulator_fidelity_checks": fidelity_rows,
+        "real_gpu_rows": real_rows,
+        "calibrated_simulation_rows": all_sim_rows,
+    }
+    (root / "dp_scaling_summary.json").write_text(json.dumps(summary_payload, indent=2) + "\n")
+    if real_rows:
+        with (root / "dp_scaling_real_gpu.csv").open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(real_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(real_rows)
+    if all_sim_rows:
+        with (root / "dp_scaling_calibrated_sim.csv").open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(all_sim_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(all_sim_rows)
+
+    if real_rows or all_sim_rows:
+        try:
+            import matplotlib
+
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+
+            w_names = [w[0] for w in workloads]
+            fig, axes = plt.subplots(len(w_names), 2, figsize=(12.5, 3.8 * max(1, len(w_names))), squeeze=False, layout="constrained")
+            for row_idx, w_name in enumerate(w_names):
+                ax_real, ax_sim = axes[row_idx]
+                w_real = [r for r in real_rows if r["workload"] == w_name]
+                w_sim = [r for r in all_sim_rows if r["workload"] == w_name]
+                for strat in ("Fixed-Target (-cost)", "Compute-Aware Bucketing", "SPFHP (-cost)", "Anchor Batching", "Combined (Anchor+KVF)"):
+                    pts = sorted((r for r in w_real if r["strategy"] == strat), key=lambda x: x["dp"])
+                    if pts:
+                        ax_real.plot(
+                            [p["dp"] for p in pts],
+                            [1.0 / max(1e-9, p["anchor_speedup_over_strategy_x"]) for p in pts],
+                            "o-",
+                            label=strat,
+                        )
+                ax_real.set_xticks(feasible_dps, [f"DP={d}\n({cp_size*d} GPUs)" for d in feasible_dps])
+                ax_real.set_ylabel("Normalized Throughput\n(Anchor = 1.0)")
+                ax_real.set_title(f"{w_name} — Real {REFERENCE_GPU} (CP={cp_size})")
+                ax_real.grid(True, linestyle="--", alpha=0.35)
+                ax_real.legend(fontsize="x-small")
+
+                for strat, marker in (
+                    ("Fixed-Target (-cost)", "s"),
+                    ("Compute-Aware Bucketing", "^"),
+                    ("SPFHP (-cost)", "D"),
+                ):
+                    s_pts = sorted((r for r in w_sim if r["strategy"] == strat), key=lambda x: x["dp"])
+                    if s_pts:
+                        line = ax_sim.plot(
+                            [p["dp"] for p in s_pts],
+                            [p["simulated_anchor_speedup_x"] for p in s_pts],
+                            "--",
+                            marker=marker,
+                            alpha=0.8,
+                            label=f"{strat} (Sim)",
+                        )
+                        color = line[0].get_color()
+                        r_pts = sorted((r for r in w_real if r["strategy"] == strat), key=lambda x: x["dp"])
+                        if r_pts:
+                            ax_sim.scatter(
+                                [p["dp"] for p in r_pts],
+                                [p["anchor_speedup_over_strategy_x"] for p in r_pts],
+                                color=color,
+                                marker="o",
+                                s=55,
+                                zorder=5,
+                                label=f"{strat} (Real GPU)",
+                            )
+                ax_sim.axhline(1.0, color="k", linestyle=":", linewidth=1.0, label="Anchor Batching = 1.0x")
+                ax_sim.set_xscale("log", base=2)
+                ax_sim.set_xticks(list(DEFAULT_DP_SCALING_SIM_REPLICAS), [str(d) for d in DEFAULT_DP_SCALING_SIM_REPLICAS])
+                ax_sim.set_xlabel("DP Replicas (log2 scale)")
+                ax_sim.set_ylabel("Anchor Speedup over Baseline (x)")
+                ax_sim.set_title(f"{w_name} — Real GPU (DP={feasible_dps}) + Calibrated Extrapolation (to DP=32)")
+                ax_sim.grid(True, linestyle="--", alpha=0.35)
+                ax_sim.legend(fontsize="xx-small", ncol=2)
+
+            fig.suptitle(f"{model.kind.upper()} (1080p, CP={cp_size}) — Anchor Batching DP-Scaling Ablation")
+            fig.savefig(root / "dp_scaling_ablation.png", dpi=160)
+            plt.close(fig)
+        except ImportError:
+            pass
+
+
 def _expected_mode_artifacts(directory: Path, modes: tuple[str, ...], node_rank: int, options: tuple) -> dict[str, Path]:
     opts = tuple(str(o) for o in options)
     if "--profile-boundary" in opts:
@@ -2336,8 +3109,10 @@ def launch_configs(args, configs, output, options=()):
                 "--modes",
                 ",".join(run_modes),
             ]
-            if dp_replicas == 1:
+            if dp_replicas == 1 and args.nodes == 2:
                 cmd.append("--single-cross-node-group")
+            elif dp_replicas is not None:
+                cmd.extend(("--dp-replicas", str(dp_replicas)))
             if args.master_addr:
                 cmd.extend(("--master-addr", args.master_addr))
             if args.nvshmem_symmetric_size is not None:

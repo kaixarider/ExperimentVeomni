@@ -451,3 +451,69 @@ def test_physical_fixed_targets_and_oracle_lower_bound(monkeypatch):
     assert bwd_runner({"dout": "DO", "q": "Q", "k": "K", "v": "V", "out": "O", "softmax_lse": "LSE", "cu_seqlens_q": None, "cu_seqlens_k": None, "max_seqlen_q": None, "max_seqlen_k": None, "dq": "DQ", "dk": "DK", "dv": "DV", "softmax_scale": 0.125, "causal": False}) == (
         "DO", "LSE", None, None, None, None, "DQ", "DK", "DV", 0.125, False
     )
+
+
+def test_dp_scaling_feasible_replicas_and_calibrated_simulation():
+    from pathlib import Path
+
+    from scripts.profile.benchmark_memdual import SyntheticDataConfig, _synthetic_frames
+    from scripts.profile.run_memdual_matrix import (
+        DATA_SEED,
+        VIDEO_FPS,
+        WanModel,
+        _feasible_dp_scaling_replicas,
+        _simulate_dp_scaling_curve,
+        latent_frames,
+        synthetic_workload,
+    )
+
+    ti2v = WanModel("ti2v", Path("."), Path("."), (1, 2, 2), 4, 16, 1024, 3072, 30, 24, 128)
+    args_2x8 = SimpleNamespace(
+        nodes=2,
+        gpus_per_node=8,
+        dp_scaling_replicas=[2, 3, 4],
+        synthetic_latent_height=None,
+        synthetic_latent_width=None,
+        synthetic_samples=120,
+        trace_max_seconds=35,
+        metadata_max_seconds=35,
+        synthetic_context_tokens=512,
+        max_pack_tokens=None,
+        bucket_width=8,
+    )
+    assert _feasible_dp_scaling_replicas(args_2x8, ti2v, 4) == [2, 3, 4]
+
+    args_1x6 = SimpleNamespace(**{**args_2x8.__dict__, "nodes": 1, "gpus_per_node": 6})
+    assert _feasible_dp_scaling_replicas(args_1x6, ti2v, 2) == [2, 3]
+
+    syn, _ = synthetic_workload(
+        args_2x8, ti2v, seconds=None, trace_ratio=(1, 3, 6), metadata_frames=None, synthetic_samples_override=120
+    )
+    pt, ph, pw = ti2v.patch_size
+    sh, sw = syn["latent_height"] // ph, syn["latent_width"] // pw
+    budget = ((latent_frames(ti2v, 35 * VIDEO_FPS) // pt) * sh * sw + 3) // 4 * 4
+    boundary = int(0.55 * budget)
+    a_ms, b_ms, c_ms = 4.6e-9, 1.8e-4, 18.0
+    norm_c = [1.0, b_ms / a_ms, c_ms / a_ms]
+    s_frames = _synthetic_frames(
+        SyntheticDataConfig(syn["frame_counts"], syn["latent_height"], syn["latent_width"], 512), DATA_SEED
+    )
+    base_lengths = [(f // pt) * sh * sw for f in s_frames]
+    rows = _simulate_dp_scaling_curve(
+        args_2x8,
+        ti2v,
+        4,
+        base_lengths,
+        (sh, sw),
+        boundary,
+        budget,
+        norm_c,
+        [a_ms, b_ms, c_ms],
+        norm_c[2] + 0.45 * ((budget + norm_c[1]) * budget),
+        (2, 3, 4, 8, 16, 32),
+        {2, 3, 4},
+    )
+    by_dp_strat = {(r["dp"], r["strategy"]): r["simulated_anchor_speedup_x"] for r in rows}
+    assert by_dp_strat[4, "SPFHP (-cost)"] > by_dp_strat[3, "SPFHP (-cost)"] > by_dp_strat[2, "SPFHP (-cost)"] >= 1.0
+    assert by_dp_strat[32, "SPFHP (-cost)"] > by_dp_strat[4, "SPFHP (-cost)"]
+    assert by_dp_strat[4, "Compute-Aware Bucketing"] > by_dp_strat[2, "Compute-Aware Bucketing"] > 1.0
