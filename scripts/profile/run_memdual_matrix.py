@@ -1478,19 +1478,20 @@ def main():
         if args.node_rank == 0 and not args.dry_run:
             plot_packing_results(args, configs)
     if not args.skip_bandwidth:
-        # Scope bandwidth sweep strictly to the flagship real-distribution main experiment:
-        # Anchor Batching + KVF ("combined") vs. No-packing reference ("baseline") on metadata.
+        # Scope bandwidth sweep to the flagship real-distribution main experiment on packed baselines:
+        # Packing + Async-Ulysses ("spfhp-cost" and "anchor") vs. Anchor Batching + KVF ("combined") on metadata.
         appendix = []
         for config, modes, cp, dp in configs:
             rel_parts = config.parent.relative_to(args.out_dir).parts
             if len(rel_parts) == 2 and rel_parts[1] == "metadata":
-                bw_modes = tuple(m for m in ("baseline", "combined") if m in modes)
+                preferred_bw = ("spfhp-cost", "anchor", "combined")
+                bw_modes = tuple(m for m in preferred_bw if m in modes)
                 if bw_modes:
                     appendix.append((config, bw_modes, cp, dp))
         if args.dry_run:
             runs = sum(len(modes) for _, modes, _, _ in appendix)
             print(
-                f"Bandwidth appendix (metadata Combined vs Baseline): {runs} runs per accepted point × "
+                f"Bandwidth appendix (metadata Packing+Async-Ulysses vs Anchor+KVF): {runs} runs per accepted point × "
                 f"{args.bandwidth_repeats} repetitions; InfiniBand user-space multi-rail (all/half/1) or "
                 "single-rail CPU RDMA contention (ib_write_bw SW), subject to calibration."
             )
