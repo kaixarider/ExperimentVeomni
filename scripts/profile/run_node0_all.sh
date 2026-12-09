@@ -54,7 +54,7 @@ no_datasets=0
 is_dry_run=0
 for arg in "$@"; do
     [[ $arg == --dry-run ]] && is_dry_run=1
-    [[ $arg == --trace-only || $arg == --qfirst-only ]] && no_datasets=1
+    [[ $arg == --trace-only || $arg == --qfirst-only || $arg == --operator-breakdown-only ]] && no_datasets=1
 done
 
 [[ -n $PYTHON_BIN && -x $PYTHON_BIN ]] || fail "Python executable not found. Activate your conda/venv environment or set PYTHON_BIN=/path/to/python."

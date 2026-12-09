@@ -231,6 +231,17 @@ def parse_args():
         action="store_true",
         help="Run only the operator-level Q-First vs. KV-First forward/backward ablation.",
     )
+    op_bd = parser.add_mutually_exclusive_group()
+    op_bd.add_argument(
+        "--skip-operator-breakdown",
+        action="store_true",
+        help="Skip the full DiT block operator runtime & All-to-All share breakdown.",
+    )
+    op_bd.add_argument(
+        "--operator-breakdown-only",
+        action="store_true",
+        help="Run only the full DiT block operator runtime & All-to-All share breakdown.",
+    )
     parser.add_argument(
         "--short-skew-sweep",
         action="store_true",
@@ -288,8 +299,12 @@ def parse_args():
     )
     args = parser.parse_args()
     if args.qfirst_only:
+        if args.trace_only or args.bandwidth_only or args.operator_breakdown_only:
+            parser.error("--qfirst-only cannot be combined with --trace-only, --bandwidth-only, or --operator-breakdown-only.")
+        args.skip_bandwidth = True
+    if args.operator_breakdown_only:
         if args.trace_only or args.bandwidth_only:
-            parser.error("--qfirst-only cannot be combined with --trace-only or --bandwidth-only.")
+            parser.error("--operator-breakdown-only cannot be combined with --trace-only or --bandwidth-only.")
         args.skip_bandwidth = True
     if args.trace_only:
         if args.bandwidth_only:
@@ -297,10 +312,12 @@ def parse_args():
         args.skip_bandwidth = True
         args.skip_kvf_block_ablation = True
         args.skip_qfirst_ablation = True
+        args.skip_operator_breakdown = True
         args.skip_extra_kvf_cp = True
         args.kvf_seconds = []
     if args.bandwidth_only:
         args.skip_qfirst_ablation = True
+        args.skip_operator_breakdown = True
         if not args.datasets:
             parser.error("--bandwidth-only requires --datasets for the metadata Combined vs Baseline sweep.")
     if args.bandwidth_repeats < 1:
@@ -317,7 +334,9 @@ def parse_args():
     if args.kvf_ablation_steps < 1:
         parser.error("--kvf-ablation-steps must be positive.")
     if not args.bandwidth_only and not (
-        args.t2v_model and args.ti2v_model and (args.datasets or args.trace_only or args.qfirst_only)
+        args.t2v_model
+        and args.ti2v_model
+        and (args.datasets or args.trace_only or args.qfirst_only or args.operator_breakdown_only)
     ):
         parser.error("Provide both model paths and, for metadata workloads, --datasets.")
     if args.steps < 0 or args.warmup_steps < 0:
@@ -1220,6 +1239,107 @@ def run_qfirst_ablation(args, models, ulysses_size, kvf_by_duration, kvf_by_mode
             args.master_port = base_port
 
 
+def run_operator_breakdown(args, models, ulysses_size):
+    """Profile full DiT block operator breakdown (Cross-Node IB vs. Intra-Node NVLink) across durations."""
+    if args.skip_operator_breakdown and not args.operator_breakdown_only:
+        return
+
+    base_durs = list(args.kvf_seconds) if args.kvf_seconds else list(KVF_SECONDS)
+    durations = sorted({5, *base_durs})
+    models_by_kind = {model.kind: model for model in models}
+
+    inter_dir = args.out_dir / "operator_breakdown"
+    inter_dir.mkdir(parents=True, exist_ok=True)
+    inter_cfg = write_config(
+        args,
+        models[0],
+        "../operator_breakdown",
+        ulysses_size,
+        seconds=base_durs[0],
+        kvf_query_blocks=4,
+    ).resolve()
+
+    intra_cfg = None
+    if args.nodes == 2:
+        intra_dir = args.out_dir / "operator_breakdown_intranode_nvlink"
+        intra_dir.mkdir(parents=True, exist_ok=True)
+        intra_cfg = write_config(
+            args,
+            models[0],
+            "../operator_breakdown_intranode_nvlink",
+            ulysses_size,
+            seconds=base_durs[0],
+            kvf_query_blocks=4,
+        ).resolve()
+
+    if args.dry_run:
+        print(
+            f"operator_breakdown (cross-node IB CP={ulysses_size}): profile full WanTransformerBlock operator times "
+            f"(FlashAttn Fwd/Bwd, Ulysses All-to-All, FFN/MLP, QKVO Proj, Cross-Attn, Norm/RoPE/AdaLN) across "
+            f"{durations}s on T2V & TI2V -> {inter_dir.relative_to(args.out_dir)}/operator_breakdown.{{json,csv,png}}"
+        )
+        if intra_cfg is not None:
+            print(
+                f"operator_breakdown_intranode_nvlink (intra-node NVLink CP={ulysses_size}): profile same operator "
+                f"breakdown on single-node NVLink and generate Cross-Node IB vs. NVLink A2A bottleneck shift report -> "
+                f"{inter_dir.relative_to(args.out_dir)}/inter_vs_intra_a2a_bottleneck.{{json,csv,png}}"
+            )
+        return
+
+    warmup_steps = max(2, min(args.warmup_steps, 3))
+    timed_steps = max(5, min(args.steps if args.steps > 0 else 8, 8))
+    common_args = [
+        "--",
+        "--ulysses-size",
+        str(ulysses_size),
+        "--t2v-model",
+        str(models_by_kind["t2v"].pipeline),
+        "--ti2v-model",
+        str(models_by_kind["ti2v"].pipeline),
+        "--durations",
+        *(str(sec) for sec in durations),
+        "--context-tokens",
+        str(args.synthetic_context_tokens),
+        "--warmup-steps",
+        str(warmup_steps),
+        "--steps",
+        str(timed_steps),
+    ]
+    if args.synthetic_latent_height is not None:
+        common_args.extend(("--latent-height", str(args.synthetic_latent_height)))
+    if args.synthetic_latent_width is not None:
+        common_args.extend(("--latent-width", str(args.synthetic_latent_width)))
+
+    base_port = args.master_port
+    args.master_port = base_port + 2
+    try:
+        inter_topo = "Cross-Node IB" if args.nodes == 2 else "Intra-Node"
+        launch_configs(
+            args,
+            [(inter_cfg, ("baseline",), ulysses_size, 2)],
+            args.out_dir,
+            ("--operator-breakdown", *common_args, "--topology-label", inter_topo),
+        )
+        if intra_cfg is not None:
+            args.master_port = base_port + 3
+            launch_configs(
+                args,
+                [(intra_cfg, ("baseline",), ulysses_size, 2)],
+                args.out_dir,
+                ("--no-reorder-ranks", "--operator-breakdown", *common_args, "--topology-label", "Intra-Node NVLink"),
+            )
+            if args.node_rank == 0:
+                from scripts.profile.profile_operator_breakdown import compare_topologies
+
+                compare_topologies(
+                    inter_dir / "operator_breakdown.json",
+                    intra_cfg.parent / "operator_breakdown.json",
+                    inter_dir,
+                )
+    finally:
+        args.master_port = base_port
+
+
 def compute_physical_fixed_targets(
     args,
     model: WanModel,
@@ -1388,7 +1508,11 @@ def main():
         )
         if not fabrics:
             return
-    if not (args.t2v_model and args.ti2v_model and (args.datasets or args.trace_only or args.qfirst_only)):
+    if not (
+        args.t2v_model
+        and args.ti2v_model
+        and (args.datasets or args.trace_only or args.qfirst_only or args.operator_breakdown_only)
+    ):
         raise ValueError("Provide both model paths and, for metadata workloads, --datasets.")
     if args.nodes == 2 and not args.master_addr and not args.dry_run:
         raise ValueError("Set --master-addr to the reachable address of node 0.")
@@ -1410,6 +1534,9 @@ def main():
             {(m.kind, sec): default_blk for m in models for sec in (args.kvf_seconds or KVF_SECONDS)},
             {m.kind: default_blk for m in models},
         )
+        return
+    if args.operator_breakdown_only:
+        run_operator_breakdown(args, models, ulysses_size)
         return
     metadata = None if args.trace_only else load_metadata_mix(args, models)
     if args.bandwidth_only:
@@ -1439,6 +1566,7 @@ def main():
         calibrations = profile_model_boundaries(args, models, ulysses_size)
         kvf_by_duration, kvf_by_model = select_kvf_query_blocks(args, models, ulysses_size, calibrations)
         run_qfirst_ablation(args, models, ulysses_size, kvf_by_duration, kvf_by_model)
+        run_operator_breakdown(args, models, ulysses_size)
     configs = []
     for model in models:
         calibration = calibrations[model.kind]
@@ -1750,6 +1878,8 @@ def _expected_mode_artifacts(directory: Path, modes: tuple[str, ...], node_rank:
         return {"anchor_profile": directory / f"anchor_profile.node{node_rank}.json"}
     if "--qfirst-ablation" in opts:
         return {"qfirst_ablation": directory / "qfirst_vs_kvfirst.json"}
+    if "--operator-breakdown" in opts:
+        return {"operator_breakdown": directory / "operator_breakdown.json"}
     is_node_tuning = "--benchmark.tune_fixed_target" in opts or "--benchmark.tune_kvf_blocks" in opts
     suffix = f".node{node_rank}.json" if is_node_tuning else ".json"
     return {mode: directory / f"{mode}{suffix}" for mode in modes}
@@ -1760,6 +1890,8 @@ def _with_memory_saver_overrides(options: tuple) -> list[str]:
     if "--qfirst-ablation" in opts:
         # Fallback to lower symmetric-memory pressure / smaller wait probe if needed
         return opts + ["--wait-probe-steps", "2"]
+    if "--operator-breakdown" in opts:
+        return opts + ["--steps", "4"]
     saver = [
         "--model.optimizer.state_offload",
         "cpu",
