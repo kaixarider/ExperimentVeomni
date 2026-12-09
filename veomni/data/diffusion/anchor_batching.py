@@ -20,6 +20,8 @@ class AnchorBatchingConfig:
     max_pack_tokens: int
     window_size: int = 256
     runtime_coefficients: list[float] = field(default_factory=lambda: [1.0, 0.0, 0.0])
+    short_fill_policy: str = "zigzag"
+    target_global_batch_videos: int = 0
 
     def __post_init__(self):
         if min(self.long_boundary, self.max_pack_tokens, self.window_size) < 1:
@@ -30,6 +32,10 @@ class AnchorBatchingConfig:
             or not any(self.runtime_coefficients)
         ):
             raise ValueError("Set three finite, nonnegative runtime coefficients [quadratic, linear, constant].")
+        if self.short_fill_policy not in ("zigzag", "sequential"):
+            raise ValueError(f"short_fill_policy must be 'zigzag' or 'sequential', got {self.short_fill_policy!r}.")
+        if self.target_global_batch_videos < 0:
+            raise ValueError("target_global_batch_videos must be nonnegative.")
 
 
 def _can_append(pack, index, tokens, costs, budget, dense_shapes):
@@ -104,6 +110,28 @@ def _short_round(remaining, dp_size, costs, budget, dense_shapes):
     return packs, skipped
 
 
+def _short_round_sequential(remaining, dp_size, costs, budget, dense_shapes):
+    """Fill short-sequence packs sequentially one pack at a time (ablating ZigzagFill)."""
+    packs = [[] for _ in range(dp_size)]
+    tokens = [0] * dp_size
+    pool = list(remaining)
+    for rank in range(dp_size):
+        reserve = dp_size - rank - 1
+        skipped = []
+        for pos, index in enumerate(pool):
+            if len(pool) - pos + len(skipped) > reserve and _can_append(
+                packs[rank], index, tokens[rank], costs, budget, dense_shapes
+            ):
+                packs[rank].append(index)
+                tokens[rank] += costs[index]
+            else:
+                skipped.append(index)
+        if not packs[rank] and skipped:
+            packs[rank].append(skipped.pop(0))
+        pool = skipped
+    return packs, pool
+
+
 def plan_anchor_rounds(lengths, dp_size, sp_size, config, *, dense_shapes=None):
     """Return synchronized DP packs and the unscheduled final indices."""
     if dp_size < 1 or sp_size < 1 or config.window_size < dp_size:
@@ -113,6 +141,7 @@ def plan_anchor_rounds(lengths, dp_size, sp_size, config, *, dense_shapes=None):
     costs = [(length + sp_size - 1) // sp_size * sp_size for length in lengths]
     if any(cost > config.max_pack_tokens for cost in costs):
         raise ValueError("An individual SP-padded sample exceeds anchor_batching.max_pack_tokens.")
+    short_fn = _short_round_sequential if getattr(config, "short_fill_policy", "zigzag") == "sequential" else _short_round
     rounds = []
     remaining = []
     for start in range(0, len(lengths), config.window_size):
@@ -122,7 +151,7 @@ def plan_anchor_rounds(lengths, dp_size, sp_size, config, *, dense_shapes=None):
             if lengths[remaining[0]] >= config.long_boundary:
                 packs, remaining = _long_round(remaining, dp_size, lengths, costs, config, dense_shapes)
             else:
-                packs, remaining = _short_round(remaining, dp_size, costs, config.max_pack_tokens, dense_shapes)
+                packs, remaining = short_fn(remaining, dp_size, costs, config.max_pack_tokens, dense_shapes)
             rounds.append(packs)
     return rounds, remaining
 
@@ -151,25 +180,52 @@ class _AnchorDataset(Dataset):
 class AnchorStepSampler(Sampler):
     """Yield per-replica indices for synchronized optimizer steps."""
 
-    def __init__(self, rounds, dp_rank, dp_size, accumulation, shuffle, seed):
+    def __init__(self, rounds, dp_rank, dp_size, accumulation, shuffle, seed, *, target_global_batch_videos=0):
         self.rounds = rounds
         self.dp_rank = dp_rank
         self.dp_size = dp_size
         self.accumulation = accumulation
         self.shuffle = shuffle
         self.seed = seed
+        self.target_global_batch_videos = int(target_global_batch_videos or 0)
         self.epoch = 0
 
-    def __len__(self):
-        return math.ceil(len(self.rounds) / self.accumulation)
-
-    def __iter__(self):
+    def round_order(self, epoch=None):
+        ep = self.epoch if epoch is None else epoch
         order = list(range(len(self.rounds)))
         if self.shuffle:
-            random.Random(self.seed + self.epoch).shuffle(order)
+            random.Random(self.seed + ep).shuffle(order)
+        return order
+
+    def step_round_groups(self, epoch=None):
+        order = self.round_order(epoch)
+        if self.target_global_batch_videos > 0:
+            groups = []
+            cur = []
+            cur_vids = 0
+            for r_idx in order:
+                vids = sum(len(pack) for pack in self.rounds[r_idx])
+                cur.append(r_idx)
+                cur_vids += vids
+                if cur_vids >= self.target_global_batch_videos:
+                    groups.append((cur, cur_vids))
+                    cur = []
+                    cur_vids = 0
+            if cur:
+                groups.append((cur, cur_vids))
+            return groups
+        groups = []
         for start in range(0, len(order), self.accumulation):
-            round_ids = order[start : start + self.accumulation]
-            global_count = sum(len(pack) for index in round_ids for pack in self.rounds[index])
+            r_ids = order[start : start + self.accumulation]
+            vids = sum(len(pack) for r_idx in r_ids for pack in self.rounds[r_idx])
+            groups.append((r_ids, vids))
+        return groups
+
+    def __len__(self):
+        return len(self.step_round_groups())
+
+    def __iter__(self):
+        for round_ids, global_count in self.step_round_groups():
             yield [
                 (sample, micro_step, global_count)
                 for micro_step, index in enumerate(round_ids)

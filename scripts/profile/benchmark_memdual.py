@@ -60,6 +60,14 @@ class BenchmarkConfig:
     mode: Literal["baseline", "kvf", "anchor", "combined", "spfhp", "bfd", "bucketing"] = "combined"
     bucket_width: int = field(default=8, metadata={"help": "Temporal patch frames per dense video bucket."})
     dp_pairing: Literal["native", "random", "cost"] = "native"
+    short_fill_policy: Literal["zigzag", "sequential"] = field(
+        default="zigzag",
+        metadata={"help": "Short-sequence round packing policy inside Anchor Batching ('zigzag' or 'sequential')."},
+    )
+    target_global_batch_videos: int = field(
+        default=0,
+        metadata={"help": "Target videos per optimizer step under true HSDP gradient accumulation (0 keeps GA=1)."},
+    )
     tune_fixed_target: bool = False
     tune_kvf_blocks: bool = False
     measure_makespan: Optional[bool] = field(
@@ -165,6 +173,12 @@ def configure_benchmark(args):
     if packed or bench.measure_makespan:
         if args.data.anchor_batching is None:
             raise ValueError("Packing and makespan experiments require data.anchor_batching calibration.")
+        if bench.short_fill_policy not in ("zigzag", "sequential"):
+            raise ValueError(f"Unknown short_fill_policy {bench.short_fill_policy!r}.")
+        if bench.target_global_batch_videos < 0:
+            raise ValueError("target_global_batch_videos must be nonnegative.")
+        args.data.anchor_batching.short_fill_policy = bench.short_fill_policy
+        args.data.anchor_batching.target_global_batch_videos = bench.target_global_batch_videos
     else:
         args.data.anchor_batching = None
 
@@ -466,6 +480,17 @@ class MemDualBenchmarkTrainer(DiTTrainer):
         else:
             super()._configure_video_batch(micro_batch)
 
+    def forward_backward_step(self, micro_batch):
+        if getattr(self, "_record_micro_events", False):
+            ev_s = torch.cuda.Event(enable_timing=True)
+            ev_e = torch.cuda.Event(enable_timing=True)
+            ev_s.record()
+            loss, loss_dict = super().forward_backward_step(micro_batch)
+            ev_e.record()
+            self._micro_events.append((ev_s, ev_e))
+            return loss, loss_dict
+        return super().forward_backward_step(micro_batch)
+
     def on_step_begin(self, micro_batches=None):
         """Count each offline sample once across its Ulysses group."""
         if not self.base.model.parallel_state.sp_enabled or self.base.model.parallel_state.sp_rank == 0:
@@ -579,6 +604,9 @@ def run_benchmark(trainer, bench):
             for _ in range(warmup_steps):
                 trainer.train_step(iterator)
     trainer.samples = 0
+    record_rounds = bool(bench.measure_makespan and trainer.base.args.data.anchor_batching is not None)
+    trainer._micro_events = []
+    trainer._record_micro_events = record_rounds
     with _benchmark_iterator(trainer) as iterator:
         torch.cuda.synchronize()
         dist.barrier()
@@ -587,6 +615,15 @@ def run_benchmark(trainer, bench):
             trainer.train_step(iterator)
         torch.cuda.synchronize()
         elapsed = perf_counter() - start
+    trainer._record_micro_events = False
+
+    synced_round_seconds = None
+    if record_rounds and trainer._micro_events:
+        local_round_sec = [s.elapsed_time(e) / 1000.0 for s, e in trainer._micro_events]
+        trainer._micro_events.clear()
+        round_vec = torch.tensor(local_round_sec, device=trainer.base.device, dtype=torch.float64)
+        dist.all_reduce(round_vec, op=dist.ReduceOp.MAX)
+        synced_round_seconds = round_vec.tolist()
 
     parallel = trainer.base.model.parallel_state
     rank = dist.get_rank()
@@ -654,6 +691,9 @@ def run_benchmark(trainer, bench):
         "world_size": len(rank_stats),
         "warmup_steps": warmup_steps,
         "steps": steps,
+        "short_fill_policy": bench.short_fill_policy if uses_anchor else None,
+        "target_global_batch_videos": bench.target_global_batch_videos,
+        "gradient_accumulation_steps": trainer.base.args.train.gradient_accumulation_steps,
         "samples": samples,
         "e2e_seconds": seconds,
         "e2e_slowest_rank": slowest_rank,
@@ -687,6 +727,9 @@ def run_benchmark(trainer, bench):
             else:
                 pairing = "random"
         result["dp_pairing"] = pairing
+        result["total_microbatch_rounds"] = len(rounds)
+        result["mean_ga_microbatches_per_step"] = round(len(rounds) / max(1, steps), 3)
+        result["mean_videos_per_global_batch"] = round(samples / max(1, steps), 3)
         result["packing_plan"] = packing_plan_stats(
             rounds,
             trainer.anchor_lengths,
@@ -695,6 +738,46 @@ def run_benchmark(trainer, bench):
             trainer.base.args.data.anchor_batching.runtime_coefficients,
             dense=uses_dense_rows,
         )
+        if synced_round_seconds is not None and len(synced_round_seconds) == len(rounds):
+            long_bound = trainer.base.args.data.anchor_batching.long_boundary
+            exec_order = trainer.anchor_sampler.round_order(epoch=0)
+            long_r = short_r = 0
+            long_v = short_v = 0
+            long_tok = short_tok = 0
+            long_sec = short_sec = 0.0
+            for step_pos, r_idx in enumerate(exec_order):
+                r_packs = rounds[r_idx]
+                r_lens = [trainer.anchor_lengths[i] for pack in r_packs for i in pack]
+                r_sec = synced_round_seconds[step_pos]
+                if max(r_lens) >= long_bound:
+                    long_r += 1
+                    long_v += len(r_lens)
+                    long_tok += sum(r_lens)
+                    long_sec += r_sec
+                else:
+                    short_r += 1
+                    short_v += len(r_lens)
+                    short_tok += sum(r_lens)
+                    short_sec += r_sec
+            tot_r_sec = max(1e-9, long_sec + short_sec)
+            result["regime_runtime_breakdown"] = {
+                "long_boundary_tokens": long_bound,
+                "sum_microbatch_gpu_seconds": round(long_sec + short_sec, 4),
+                "long_rounds": {
+                    "rounds": long_r,
+                    "videos": long_v,
+                    "tokens": long_tok,
+                    "gpu_seconds": round(long_sec, 4),
+                    "pct_of_round_time": round(100.0 * long_sec / tot_r_sec, 2),
+                },
+                "short_rounds": {
+                    "rounds": short_r,
+                    "videos": short_v,
+                    "tokens": short_tok,
+                    "gpu_seconds": round(short_sec, 4),
+                    "pct_of_round_time": round(100.0 * short_sec / tot_r_sec, 2),
+                },
+            }
 
     if rank == 0 and bench.mode == "bucketing":
         result["bucket_plan"] = trainer.bucket_plan

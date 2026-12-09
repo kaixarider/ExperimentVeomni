@@ -489,6 +489,7 @@ class DiTTrainer:
                 args.train.gradient_accumulation_steps,
                 args.data.dataloader.shuffle,
                 args.train.seed,
+                target_global_batch_videos=getattr(config, "target_global_batch_videos", 0),
             )
             args._train_steps = len(self.anchor_sampler)
             self.base.train_steps = args.train_steps

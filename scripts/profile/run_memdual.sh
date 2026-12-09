@@ -136,7 +136,7 @@ IFS=, read -r -a cases <<< "$modes"
 (("${#cases[@]}" > 0 && master_port + ${#cases[@]} - 1 <= 65535)) || fail "Invalid modes or port range."
 for mode in "${cases[@]}"; do
     case "$mode" in
-        baseline|kvf|anchor|combined|spfhp|bfd|bucketing|baseline-sync|anchor-sync) ;;
+        baseline|kvf|anchor|combined|spfhp|bfd|bucketing|baseline-sync|anchor-sync|anchor-nozigzag|combined-nozigzag) ;;
         *-cost|*-random)
             case "${mode%-*}" in
                 baseline|kvf|anchor|combined|spfhp|bfd|bucketing) ;;
@@ -285,6 +285,8 @@ for index in "${!cases[@]}"; do
     pairing=()
     if [[ $label == *-cost || $label == *-random ]]; then
         pairing=(--benchmark.dp_pairing "${label##*-}")
+    elif [[ $label == *-nozigzag ]]; then
+        pairing=(--benchmark.short_fill_policy sequential)
     fi
     reference=async_ulysses
     if [[ $label == *-sync ]]; then

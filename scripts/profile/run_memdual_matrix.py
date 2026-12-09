@@ -27,6 +27,8 @@ FIXED_MODES = ("baseline", "kvf")
 PACKING_MODES = ("anchor", "combined", "spfhp", "bfd", "bucketing")
 # Default fair comparison (§6.2): Anchor/Combined use native Anchor pairing; SPFHP/Bucketing baselines use DP cost pairing.
 CORE_MIXED_MODES = ("anchor", "combined", "spfhp-cost", "bucketing-cost")
+ANCHOR_ATTRIBUTION_WORKLOADS = frozenset({"metadata", "synthetic_trace/L1_M3_S6", "synthetic_short_skew/L1_M0_S9"})
+DEFAULT_GA_GLOBAL_BATCH_VIDEOS = (32, 64)
 CORE_FIXED_TARGET_MODES = ("baseline-cost",)
 # Exhaustive DP-pairing ablation modes (enabled via --full-pairing-ablation or standalone_modes).
 MIXED_MODES = (*PACKING_MODES, "anchor-random", "combined-random", *(f"{mode}-cost" for mode in PACKING_MODES))
@@ -297,6 +299,19 @@ def parse_args():
         action="store_true",
         help="Run all random + cost DP-pairing variants across every mixed workload instead of the fair -cost baseline set.",
     )
+    parser.add_argument(
+        "--ga-global-batch-videos",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_GA_GLOBAL_BATCH_VIDEOS),
+        metavar="VIDEOS",
+        help="Target videos per global batch for the true HSDP gradient-accumulation ablation on metadata (default: 32 64).",
+    )
+    parser.add_argument(
+        "--skip-ga-ablation",
+        action="store_true",
+        help="Skip the equal-global-batch HSDP gradient-accumulation ablation on metadata.",
+    )
     args = parser.parse_args()
     if args.qfirst_only:
         if args.trace_only or args.bandwidth_only or args.operator_breakdown_only:
@@ -322,6 +337,9 @@ def parse_args():
             parser.error("--bandwidth-only requires --datasets for the metadata Combined vs Baseline sweep.")
     if args.bandwidth_repeats < 1:
         parser.error("--bandwidth-repeats must be positive.")
+    if any(g < 1 for g in args.ga_global_batch_videos):
+        parser.error("--ga-global-batch-videos values must be positive integers.")
+    args.ga_global_batch_videos = sorted(set(args.ga_global_batch_videos))
     if args.boundary_candidates < 1 or not (0.0 < args.boundary_tolerance < 0.5):
         parser.error("--boundary-candidates must be positive and --boundary-tolerance must lie in (0, 0.5).")
     if args.ib_contention_gbps is not None and any(rate <= 0 for rate in args.ib_contention_gbps):
@@ -368,11 +386,12 @@ def parse_args():
     }
     active_mixed = MIXED_MODES if args.full_pairing_ablation else CORE_MIXED_MODES
     active_ft = FIXED_TARGET_MODES if args.full_pairing_ablation else CORE_FIXED_TARGET_MODES
-    per_mix = len(active_mixed) + len(active_ft)
+    per_mix = len(active_mixed) + len(active_ft) + 1
+    ga_runs = 0 if args.skip_ga_ablation else 2 * len(args.ga_global_batch_videos) * 5
     packing_runs = len(FIXED_MODES) + per_mix + len(ratios) * (1 + per_mix)
     fixed_runs = (1 + len(FIXED_MODES)) * len(args.kvf_seconds)
     ablation_runs = 2 * len(args.kvf_seconds) * (2 + len(args.kvf_block_candidates))
-    runs = max(ablation_runs, 2 + 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs)
+    runs = max(900 + ga_runs, ablation_runs, 6 + ga_runs + 2 * packing_runs + (2 + len(args.extra_kvf_cp)) * fixed_runs)
     if not 0 <= args.node_rank < args.nodes or not 1 <= args.master_port <= 65536 - runs:
         parser.error(f"Invalid node rank or base port for {runs} consecutive rendezvous ports.")
     if args.gpus_per_node % 2 or args.gpus_per_node < (4 if args.nodes == 1 else 2):
@@ -1464,6 +1483,8 @@ def packing_configs(
     )
     # Metadata also has a KVF-only comparison with fixed-size microbatches.
     modes = (*FIXED_MODES, *mixed_modes) if metadata is not None else ("baseline", *mixed_modes)
+    if workload in ANCHOR_ATTRIBUTION_WORKLOADS and "anchor-nozigzag" not in modes:
+        modes = (*modes, "anchor-nozigzag")
     yield config, modes, ulysses_size, 2
 
 
@@ -1641,6 +1662,9 @@ def main():
         launch_configs(args, run_configs, args.out_dir)
         if args.node_rank == 0 and not args.dry_run:
             plot_packing_results(args, configs)
+            summarize_anchor_component_attribution(args, models, configs)
+        if metadata is not None and not args.skip_ga_ablation:
+            run_global_batch_ga_ablation(args, models, metadata, calibrations, kvf_by_model, ulysses_size, configs)
     if not args.skip_bandwidth:
         # Scope bandwidth sweep to the flagship real-distribution main experiment on multimodal & Anchor packing:
         # Compute-Aware Bucketing + Async-Ulysses ("bucketing-cost") and Anchor + Async-Ulysses ("anchor")
@@ -1787,6 +1811,9 @@ def plot_packing_results(args, configs):
         directory = workload.parent if trace else workload
         for mode in modes:
             base, _, suffix = mode.partition("-")
+            if suffix == "nozigzag":
+                # Summarized and plotted separately in summarize_anchor_component_attribution.
+                continue
             label = {"baseline": "No packing", "bucketing": "Compute-Aware Bucketing"}.get(base, base)
             if fixed:
                 label = "Fixed Target" if trace else f"Fixed Target ({path.parent.name})"
@@ -1796,7 +1823,7 @@ def plot_packing_results(args, configs):
                 continue
             row = json.loads(mode_file.read_text())
             if "pack_digest" in row:
-                key = (path, base)
+                key = (path, base, row.get("short_fill_policy"))
                 if pack_digests.setdefault(key, row["pack_digest"]) != row["pack_digest"]:
                     raise ValueError(f"DP pairing changed packs for {path.parent}/{base}.")
             if not args.full_pairing_ablation:
@@ -1870,6 +1897,359 @@ def plot_packing_results(args, configs):
         directory.mkdir(parents=True, exist_ok=True)
         fig.savefig(directory / filename, dpi=160)
         plt.close(fig)
+
+
+def summarize_anchor_component_attribution(args, models, configs) -> None:
+    """Report (1) per-round Long vs. Short GPU seconds across all workloads and (2) Long-Anchor vs. ZigzagFill attribution."""
+    for model in models:
+        m_dir = args.out_dir / model.kind
+        workload_entries: dict[str, dict[str, dict]] = defaultdict(dict)
+        for path, modes, _, _ in configs:
+            rel = path.parent.relative_to(args.out_dir).parts
+            if not rel or rel[0] != model.kind:
+                continue
+            fixed = path.parent.parent.name == "fixed_target"
+            w_path = path.parents[2] if fixed else path.parent
+            w_name = str(w_path.relative_to(m_dir))
+            if w_name.startswith("synthetic_fixed"):
+                continue
+            for mode in modes:
+                m_file = path.parent / f"{mode}.json"
+                if not m_file.is_file():
+                    continue
+                key = "fixed_target" if fixed else mode
+                workload_entries[w_name][key] = json.loads(m_file.read_text())
+
+        if not workload_entries:
+            continue
+
+        regime_rows = []
+        attrib_rows = []
+        sep = "=" * 124
+        dash = "-" * 124
+        print(f"\n{sep}")
+        print(f"[ANCHOR BATCHING LONG-ROUND vs. SHORT-ZIGZAG RUNTIME & ATTRIBUTION REPORT] model={model.kind}")
+        print(sep)
+        for w_name in sorted(workload_entries):
+            modes_map = workload_entries[w_name]
+            for m_key, row in modes_map.items():
+                rb = row.get("regime_runtime_breakdown") or {}
+                lr = rb.get("long_rounds") or {}
+                sr = rb.get("short_rounds") or {}
+                regime_rows.append(
+                    {
+                        "model": model.kind,
+                        "workload": w_name,
+                        "mode": m_key,
+                        "makespan_s": round(row.get("makespan_seconds", 0.0), 4),
+                        "long_rounds": lr.get("rounds", 0),
+                        "long_videos": lr.get("videos", 0),
+                        "long_gpu_s": lr.get("gpu_seconds", 0.0),
+                        "long_pct_time": lr.get("pct_of_round_time", 0.0),
+                        "short_rounds": sr.get("rounds", 0),
+                        "short_videos": sr.get("videos", 0),
+                        "short_gpu_s": sr.get("gpu_seconds", 0.0),
+                        "short_pct_time": sr.get("pct_of_round_time", 0.0),
+                    }
+                )
+
+            if all(k in modes_map for k in ("spfhp-cost", "anchor-nozigzag", "anchor")):
+                t_spfhp = modes_map["spfhp-cost"]["makespan_seconds"]
+                t_nozig = modes_map["anchor-nozigzag"]["makespan_seconds"]
+                t_anchor = modes_map["anchor"]["makespan_seconds"]
+                t_comb = modes_map.get("combined", {}).get("makespan_seconds")
+                t_bkt = modes_map.get("bucketing-cost", {}).get("makespan_seconds")
+                t_ft = modes_map.get("fixed_target", {}).get("makespan_seconds")
+                total_saved = t_spfhp - t_anchor
+                long_saved = t_spfhp - t_nozig
+                zigzag_saved = t_nozig - t_anchor
+                long_share_pct = round(100.0 * long_saved / total_saved, 2) if abs(total_saved) > 1e-6 else 0.0
+                zigzag_share_pct = round(100.0 * zigzag_saved / total_saved, 2) if abs(total_saved) > 1e-6 else 0.0
+                anc_rb = modes_map["anchor"].get("regime_runtime_breakdown") or {}
+                anc_long_s = (anc_rb.get("long_rounds") or {}).get("gpu_seconds", 0.0)
+                anc_short_s = (anc_rb.get("short_rounds") or {}).get("gpu_seconds", 0.0)
+                print(
+                    f"  Workload: {w_name:<28s} | SPFHP-cost={t_spfhp:.2f}s -> +LongAnchorOnly={t_nozig:.2f}s "
+                    f"-> +ZigzagFill(Anchor)={t_anchor:.2f}s"
+                    + (f" -> +KVF(Combined)={t_comb:.2f}s" if t_comb else "")
+                )
+                print(
+                    f"    Total Saved vs SPFHP-cost: {total_saved:+.2f}s | "
+                    f"Long-Sequence Anchor Isolation: {long_saved:+.2f}s ({long_share_pct:.1f}%) | "
+                    f"Short-Sequence ZigzagFill: {zigzag_saved:+.2f}s ({zigzag_share_pct:.1f}%)"
+                )
+                print(
+                    f"    Anchor Internal Round Time: Long-Anchor Rounds = {anc_long_s:.2f}s, "
+                    f"Short-Zigzag Rounds = {anc_short_s:.2f}s"
+                )
+                print(f"  {dash[2:]}")
+                attrib_rows.append(
+                    {
+                        "model": model.kind,
+                        "workload": w_name,
+                        "bucketing_cost_s": round(t_bkt, 4) if t_bkt is not None else None,
+                        "fixed_target_cost_s": round(t_ft, 4) if t_ft is not None else None,
+                        "spfhp_cost_s": round(t_spfhp, 4),
+                        "anchor_no_zigzag_s": round(t_nozig, 4),
+                        "anchor_full_s": round(t_anchor, 4),
+                        "combined_kvf_s": round(t_comb, 4) if t_comb is not None else None,
+                        "total_saved_vs_spfhp_s": round(total_saved, 4),
+                        "long_anchor_isolation_saved_s": round(long_saved, 4),
+                        "short_zigzag_fill_saved_s": round(zigzag_saved, 4),
+                        "long_anchor_contribution_pct": long_share_pct,
+                        "short_zigzag_contribution_pct": zigzag_share_pct,
+                        "anchor_long_rounds_gpu_s": anc_long_s,
+                        "anchor_short_rounds_gpu_s": anc_short_s,
+                    }
+                )
+        print(f"{sep}\n", flush=True)
+
+        summary_payload = {
+            "model": model.kind,
+            "component_attribution": attrib_rows,
+            "regime_runtime_breakdown": regime_rows,
+        }
+        (m_dir / "anchor_component_attribution.json").write_text(json.dumps(summary_payload, indent=2) + "\n")
+        if regime_rows:
+            with (m_dir / "anchor_long_short_round_times.csv").open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(regime_rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(regime_rows)
+        if attrib_rows:
+            with (m_dir / "anchor_component_attribution.csv").open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(attrib_rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(attrib_rows)
+            try:
+                import matplotlib
+
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+
+                fig, (ax_m, ax_s) = plt.subplots(1, 2, figsize=(12.5, 4.4), layout="constrained")
+                xs = list(range(len(attrib_rows)))
+                w_lbls = [r["workload"].replace("synthetic_", "") for r in attrib_rows]
+                w = 0.22
+                ax_m.bar([x - 1.5 * w for x in xs], [r["spfhp_cost_s"] for r in attrib_rows], width=w, label="SPFHP-cost")
+                ax_m.bar(
+                    [x - 0.5 * w for x in xs],
+                    [r["anchor_no_zigzag_s"] for r in attrib_rows],
+                    width=w,
+                    label="+ Long-Anchor Only (w/o Zigzag)",
+                )
+                ax_m.bar([x + 0.5 * w for x in xs], [r["anchor_full_s"] for r in attrib_rows], width=w, label="+ ZigzagFill (Anchor)")
+                if all(r["combined_kvf_s"] is not None for r in attrib_rows):
+                    ax_m.bar(
+                        [x + 1.5 * w for x in xs],
+                        [r["combined_kvf_s"] for r in attrib_rows],
+                        width=w,
+                        label="+ KVF (Combined)",
+                    )
+                ax_m.set_xticks(xs, w_lbls)
+                ax_m.set_ylabel("Makespan (s)")
+                ax_m.set_title(f"{model.kind.upper()} — Stepwise Component Ablation")
+                ax_m.legend(fontsize="x-small")
+
+                long_s = [r["anchor_long_rounds_gpu_s"] for r in attrib_rows]
+                short_s = [r["anchor_short_rounds_gpu_s"] for r in attrib_rows]
+                ax_s.bar(xs, long_s, width=0.45, color="#d0021b", label="Long-Anchor Rounds (s >= L_bound)")
+                ax_s.bar(xs, short_s, bottom=long_s, width=0.45, color="#4a90e2", label="Short-Zigzag Rounds (s < L_bound)")
+                ax_s.set_xticks(xs, w_lbls)
+                ax_s.set_ylabel("Synchronized Round GPU Time (s)")
+                ax_s.set_title(f"{model.kind.upper()} — Anchor Time in Long vs. Short Rounds")
+                ax_s.legend(fontsize="x-small")
+                fig.savefig(m_dir / "anchor_component_attribution.png", dpi=160)
+                plt.close(fig)
+            except ImportError:
+                pass
+
+
+def run_global_batch_ga_ablation(args, models, metadata, calibrations, kvf_by_model, ulysses_size, configs) -> None:
+    """Evaluate KVF + Anchor training-time savings under equal Global Batch Size and true HSDP gradient accumulation."""
+    selected_ft: dict[str, tuple[float | None, int | None]] = {}
+    for path, _, _, _ in configs:
+        rel = path.parent.relative_to(args.out_dir).parts
+        if len(rel) >= 4 and rel[1] == "metadata" and rel[2] == "fixed_target":
+            if path.is_file():
+                bench = json.loads(path.read_text()).get("benchmark") or {}
+                selected_ft[rel[0]] = (bench.get("fixed_target_runtime"), bench.get("fixed_target_runtime_ms"))
+            else:
+                selected_ft[rel[0]] = (None, None)
+
+    ga_modes = ("bucketing-cost", "spfhp-cost", "anchor", "combined")
+    if args.dry_run:
+        print(
+            f"metadata_ga_ablation: benchmark equal-global-batch true HSDP gradient accumulation "
+            f"(target_global_batch_videos={args.ga_global_batch_videos}; main matrix stays GA=1) across "
+            f"Fixed-Target-cost + {list(ga_modes)} on T2V & TI2V metadata ({args.metadata_samples} clips) -> "
+            "<model>/metadata_ga_ablation/ga_global_batch_summary.{json,csv,png}"
+        )
+        return
+
+    base_port = args.master_port
+    port_cursor = base_port + 800
+    try:
+        for model in models:
+            cal = calibrations[model.kind]
+            m_blocks = kvf_by_model[model.kind]
+            ft_val, ft_ms = selected_ft.get(model.kind, (None, None))
+            for gbs in args.ga_global_batch_videos:
+                w_base = f"metadata_ga_ablation/gbs_{gbs}"
+                cases = []
+                if ft_val is not None:
+                    ft_cfg = write_config(
+                        args,
+                        model,
+                        f"{w_base}/fixed_target",
+                        ulysses_size,
+                        metadata=metadata,
+                        fixed_target=ft_val,
+                        fixed_target_ms=ft_ms,
+                        calibration=cal,
+                        kvf_query_blocks=m_blocks,
+                        warmup_override=1,
+                    )
+                    cases.append((ft_cfg, ("baseline-cost",), ulysses_size, 2))
+                main_cfg = write_config(
+                    args,
+                    model,
+                    w_base,
+                    ulysses_size,
+                    metadata=metadata,
+                    calibration=cal,
+                    kvf_query_blocks=m_blocks,
+                    warmup_override=1,
+                )
+                cases.append((main_cfg, ga_modes, ulysses_size, 2))
+                args.master_port = port_cursor
+                port_cursor += sum(len(m) for _, m, _, _ in cases)
+                launch_configs(
+                    args,
+                    cases,
+                    args.out_dir,
+                    ("--", "--benchmark.target_global_batch_videos", str(gbs)),
+                )
+
+            if args.node_rank == 0:
+                _summarize_ga_global_batch(args, model)
+    finally:
+        args.master_port = base_port
+
+
+def _summarize_ga_global_batch(args, model: WanModel) -> None:
+    m_dir = args.out_dir / model.kind
+    ga_root = m_dir / "metadata_ga_ablation"
+    ga_root.mkdir(parents=True, exist_ok=True)
+
+    # Collect GA=1 reference from Stage 5 metadata + each GBS setting
+    points: list[tuple[str, int, Path, Path | None]] = []
+    ft_sel_file = m_dir / "metadata" / "fixed_target_selection.json"
+    ga1_ft_dir = None
+    if ft_sel_file.is_file():
+        sel_b = json.loads(ft_sel_file.read_text()).get("budget")
+        if sel_b:
+            ga1_ft_dir = m_dir / "metadata" / "fixed_target" / sel_b
+    points.append(("GA=1 (Main)", 0, m_dir / "metadata", ga1_ft_dir))
+    for gbs in args.ga_global_batch_videos:
+        d = ga_root / f"gbs_{gbs}"
+        points.append((f"GBS={gbs} (True GA)", gbs, d, d / "fixed_target"))
+
+    rows = []
+    sep = "=" * 124
+    dash = "-" * 124
+    print(f"\n{sep}")
+    print(f"[EQUAL GLOBAL BATCH & TRUE HSDP GRADIENT ACCUMULATION REPORT] model={model.kind} (metadata {args.metadata_samples} clips)")
+    print(sep)
+    for setting_lbl, gbs_val, main_d, ft_d in points:
+        entries: dict[str, dict] = {}
+        if ft_d and (ft_d / "baseline-cost.json").is_file():
+            entries["Fixed-Target (-cost)"] = json.loads((ft_d / "baseline-cost.json").read_text())
+        for m_file, m_lbl in (
+            ("bucketing-cost.json", "Compute-Aware Bucketing"),
+            ("spfhp-cost.json", "SPFHP (-cost)"),
+            ("anchor.json", "Anchor Batching"),
+            ("combined.json", "Combined (Anchor+KVF)"),
+        ):
+            fp = main_d / m_file
+            if fp.is_file():
+                entries[m_lbl] = json.loads(fp.read_text())
+        if not entries:
+            continue
+        comb_s = entries.get("Combined (Anchor+KVF)", {}).get("makespan_seconds")
+        anc_s = entries.get("Anchor Batching", {}).get("makespan_seconds")
+        print(f"  Setting: {setting_lbl}")
+        print(f"  {dash[2:]}")
+        print(
+            f"  {'Strategy':<25s} | {'Makespan(s)':>11s} | {'Opt.Steps':>9s} | {'Mean GA':>8s} | "
+            f"{'Vids/Step':>9s} | {'Saved by Anchor':>15s} | {'Saved by Anchor+KVF':>19s}"
+        )
+        print(f"  {dash[2:]}")
+        for strat_lbl, data in entries.items():
+            ms_s = data["makespan_seconds"]
+            opt_steps = data["steps"]
+            mean_ga = data.get("mean_ga_microbatches_per_step", 1.0)
+            vids_step = data.get("mean_videos_per_global_batch", data["samples"] / max(1, opt_steps))
+            anc_save = (100.0 * (ms_s - anc_s) / ms_s) if (anc_s and ms_s > 0) else 0.0
+            comb_save = (100.0 * (ms_s - comb_s) / ms_s) if (comb_s and ms_s > 0) else 0.0
+            print(
+                f"  {strat_lbl:<25s} | {ms_s:11.2f} | {opt_steps:9d} | {mean_ga:8.2f} | "
+                f"{vids_step:9.1f} | {anc_save:+14.1f}% | {comb_save:+18.1f}%"
+            )
+            rows.append(
+                {
+                    "model": model.kind,
+                    "setting": setting_lbl,
+                    "target_global_batch_videos": gbs_val,
+                    "strategy": strat_lbl,
+                    "makespan_seconds": round(ms_s, 4),
+                    "samples_per_second": round(data["samples_per_second"], 4),
+                    "optimizer_steps": opt_steps,
+                    "total_microbatch_rounds": data.get("total_microbatch_rounds", opt_steps),
+                    "mean_ga_microbatches_per_step": mean_ga,
+                    "mean_videos_per_global_batch": vids_step,
+                    "time_saved_by_anchor_pct": round(anc_save, 2),
+                    "time_saved_by_combined_kvf_pct": round(comb_save, 2),
+                }
+            )
+        print(f"  {dash[2:]}")
+    print(f"{sep}\n", flush=True)
+
+    (ga_root / "ga_global_batch_summary.json").write_text(json.dumps({"model": model.kind, "rows": rows}, indent=2) + "\n")
+    if rows:
+        with (ga_root / "ga_global_batch_summary.csv").open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+        try:
+            import matplotlib
+
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+
+            settings = list(dict.fromkeys(r["setting"] for r in rows))
+            strats = list(dict.fromkeys(r["strategy"] for r in rows))
+            fig, ax = plt.subplots(figsize=(9.5, 4.4), layout="constrained")
+            n_s = max(1, len(strats))
+            w = min(0.16, 0.78 / n_s)
+            for s_idx, strat in enumerate(strats):
+                xs = []
+                ys = []
+                for g_idx, setting in enumerate(settings):
+                    match = next((r for r in rows if r["setting"] == setting and r["strategy"] == strat), None)
+                    if match is not None:
+                        xs.append(g_idx + (s_idx - (n_s - 1) / 2) * w)
+                        ys.append(match["makespan_seconds"])
+                if xs:
+                    ax.bar(xs, ys, width=w * 0.92, label=strat)
+            ax.set_xticks(range(len(settings)), settings)
+            ax.set_ylabel("Epoch Makespan (s)")
+            ax.set_title(f"{model.kind.upper()} — Training Time under GA=1 vs. Equal-Global-Batch HSDP Gradient Accumulation")
+            ax.grid(axis="y", linestyle="--", alpha=0.35)
+            ax.legend(fontsize="x-small")
+            fig.savefig(ga_root / "ga_global_batch_summary.png", dpi=160)
+            plt.close(fig)
+        except ImportError:
+            pass
 
 
 def _expected_mode_artifacts(directory: Path, modes: tuple[str, ...], node_rank: int, options: tuple) -> dict[str, Path]:
