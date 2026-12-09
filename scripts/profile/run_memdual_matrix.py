@@ -156,8 +156,8 @@ def parse_args():
     parser.add_argument(
         "--metadata-samples",
         type=int,
-        default=1200,
-        help="Maximum mixed metadata clips for each model (default: 1200).",
+        default=900,
+        help="Maximum mixed metadata clips for each model (default: 900).",
     )
     parser.add_argument(
         "--metadata-max-seconds",
@@ -211,7 +211,14 @@ def parse_args():
     parser.add_argument(
         "--skip-extra-kvf-cp",
         action="store_true",
-        help="Skip the additional two-node KVF pairs at CP 10 (T2V) and CP 12 (TI2V).",
+        default=True,
+        help="Skip the additional two-node KVF pairs at CP 10 (T2V) and CP 12 (TI2V) (default: skipped).",
+    )
+    parser.add_argument(
+        "--enable-extra-kvf-cp",
+        dest="skip_extra_kvf_cp",
+        action="store_false",
+        help="Opt in to the additional two-node KVF pairs at CP 10 (T2V) and CP 12 (TI2V).",
     )
     qfirst = parser.add_mutually_exclusive_group()
     qfirst.add_argument(
